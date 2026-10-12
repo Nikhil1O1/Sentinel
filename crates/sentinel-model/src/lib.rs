@@ -146,7 +146,25 @@ pub enum LiveEvent {
         session_id: SessionId,
         ts: i64,
     },
+    ProcessStarted(ProcessInfo),
+    ProcessExited {
+        session_id: SessionId,
+        pid: i32,
+        ts: i64,
+    },
     Access(Access),
+    /// The session's processes were frozen because `access` hit a pause rule.
+    SessionPaused {
+        session_id: SessionId,
+        ts: i64,
+        access: Box<Access>,
+    },
+    SessionResumed {
+        session_id: SessionId,
+        ts: i64,
+        /// "resumed", "killed" or "freeze failed: …".
+        how: String,
+    },
     /// The sensor stopped or failed; the UI should show it's no longer watching.
     SensorStatus {
         running: bool,

@@ -1,0 +1,10 @@
+//! The engine between the OS sensor and the web UI: configuration, session
+//! tracking, the event journal and freezing paused sessions.
+
+pub mod config;
+pub mod engine;
+pub mod freeze;
+pub mod journal;
+
+pub use config::{Config, ConfigError, ConfigFile};
+pub use engine::{Engine, FreezeRequest, Output, PathStats, Session, SessionSummary};

@@ -1,0 +1,944 @@
+//! Turns sensor events into sessions: follows each agent's process tree,
+//! attributes file accesses to it, aggregates them per path and flags
+//! protected paths.
+//!
+//! The engine does no I/O. [`Engine::handle`] derives [`LiveEvent`]s from a
+//! sensor event and applies them to its own state; [`Engine::apply`] is the
+//! same state update on its own, which is how a journal is restored.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use sentinel_model::{
+    Access, AccessKind, Command, LiveEvent, ProcessInfo, RuleAction, SessionId, SessionInfo,
+};
+use sentinel_sensor::{RunningProcess, SensorEvent};
+use serde::Serialize;
+use uuid::Uuid;
+
+use crate::config::Config;
+
+/// Accesses kept per session for the feed.
+const RECENT_CAP: usize = 2_000;
+/// Distinct paths kept per session; later new paths are counted, not stored.
+const PATHS_CAP: usize = 50_000;
+/// Process names remembered per path.
+const PATH_PROCESSES_CAP: usize = 8;
+/// A repeat of the session's previous access within this window only bumps
+/// the counters. Tools that re-open the same file in a loop would otherwise
+/// flood the feed.
+const REPEAT_WINDOW_MS: i64 = 2_000;
+
+/// Per-path totals for one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PathStats {
+    pub counts: BTreeMap<AccessKind, u32>,
+    pub first_ts: i64,
+    pub last_ts: i64,
+    pub is_dir: bool,
+    /// Name of the protected rule covering the path, if any.
+    pub protected: Option<String>,
+    pub processes: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub info: SessionInfo,
+    pub processes: Vec<ProcessInfo>,
+    /// Live pid → index into `processes`.
+    live: HashMap<i32, usize>,
+    pub paths: BTreeMap<String, PathStats>,
+    /// New paths not stored because of [`PATHS_CAP`].
+    pub dropped_paths: u64,
+    pub recent: VecDeque<Access>,
+    pub alerts: Vec<Access>,
+    /// The access that froze the session, while it is frozen.
+    pub paused: Option<Access>,
+    last: Option<(i32, AccessKind, String, i64)>,
+}
+
+impl Session {
+    fn new(info: SessionInfo) -> Self {
+        Self {
+            info,
+            processes: Vec::new(),
+            live: HashMap::new(),
+            paths: BTreeMap::new(),
+            dropped_paths: 0,
+            recent: VecDeque::new(),
+            alerts: Vec::new(),
+            paused: None,
+            last: None,
+        }
+    }
+
+    pub fn live_pids(&self) -> Vec<i32> {
+        let mut pids: Vec<_> = self.live.keys().copied().collect();
+        pids.sort_unstable();
+        pids
+    }
+
+    pub fn summary(&self) -> SessionSummary {
+        let mut totals = BTreeMap::new();
+        for stats in self.paths.values() {
+            for (kind, n) in &stats.counts {
+                *totals.entry(*kind).or_insert(0u64) += u64::from(*n);
+            }
+        }
+        SessionSummary {
+            info: self.info.clone(),
+            paths: self.paths.len() as u64 + self.dropped_paths,
+            totals,
+            alerts: self.alerts.len() as u64,
+            processes: self.processes.len() as u64,
+            live_processes: self.live.len() as u64,
+            paused: self.paused.clone(),
+        }
+    }
+}
+
+/// What the session list shows.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionSummary {
+    #[serde(flatten)]
+    pub info: SessionInfo,
+    pub paths: u64,
+    pub totals: BTreeMap<AccessKind, u64>,
+    pub alerts: u64,
+    pub processes: u64,
+    pub live_processes: u64,
+    pub paused: Option<Access>,
+}
+
+/// A request to freeze a session, returned by [`Engine::handle`] for the
+/// caller to carry out (the engine itself does no I/O).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FreezeRequest {
+    pub session_id: SessionId,
+    pub pids: Vec<i32>,
+    pub access: Access,
+}
+
+#[derive(Debug, Default)]
+pub struct Output {
+    pub events: Vec<LiveEvent>,
+    pub freeze: Option<FreezeRequest>,
+}
+
+pub struct Engine {
+    config: Config,
+    /// Pids of live processes that belong to a session.
+    pids: HashMap<i32, SessionId>,
+    sessions: HashMap<SessionId, Session>,
+    /// Session ids in start order.
+    order: Vec<SessionId>,
+    /// Sentinel's own pid; its accesses are never recorded.
+    own_pid: i32,
+}
+
+impl Engine {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            pids: HashMap::new(),
+            sessions: HashMap::new(),
+            order: Vec::new(),
+            own_pid: std::process::id() as i32,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn sessions(&self) -> impl DoubleEndedIterator<Item = &Session> {
+        self.order.iter().filter_map(|id| self.sessions.get(id))
+    }
+
+    pub fn session(&self, id: &SessionId) -> Option<&Session> {
+        self.sessions.get(id)
+    }
+
+    /// The session a live process belongs to.
+    pub fn session_of(&self, pid: i32) -> Option<SessionId> {
+        self.pids.get(&pid).copied()
+    }
+
+    /// Pick up processes that were running before Sentinel started.
+    /// `processes` must list parents before children.
+    pub fn seed(&mut self, processes: &[RunningProcess]) -> Vec<LiveEvent> {
+        let mut out = Vec::new();
+        for p in processes {
+            if p.pid == self.own_pid || self.pids.contains_key(&p.pid) {
+                continue;
+            }
+            let start = out.len();
+            if let Some(session_id) = self.session_of(p.ppid) {
+                out.push(LiveEvent::ProcessStarted(process_info(
+                    session_id,
+                    p.pid,
+                    p.ppid,
+                    &p.executable,
+                    &p.args,
+                    p.started_at,
+                )));
+            } else if let Some(agent) = self.config.match_agent(&p.executable, &p.args) {
+                out.extend(self.start_session(
+                    agent.name,
+                    p.pid,
+                    p.ppid,
+                    &p.executable,
+                    &p.args,
+                    p.cwd.clone(),
+                    p.started_at,
+                    true,
+                ));
+            } else {
+                continue;
+            }
+            for event in &out[start..] {
+                self.apply(event);
+            }
+        }
+        out
+    }
+
+    pub fn handle(&mut self, event: &SensorEvent) -> Output {
+        let mut out = Output::default();
+        match event {
+            SensorEvent::Fork { ts, parent, child } => {
+                // A fork of an untracked parent onto a tracked pid means the
+                // old process's exit was missed and the pid was reused.
+                if let Some(stale) = self.pids.get(child).copied() {
+                    if self.session_of(*parent) != Some(stale) {
+                        out.events.push(LiveEvent::ProcessExited {
+                            session_id: stale,
+                            pid: *child,
+                            ts: *ts,
+                        });
+                    }
+                }
+                if let Some(session_id) = self.session_of(*parent) {
+                    // The child runs the parent's image until it execs.
+                    let parent_info = self.process(session_id, *parent);
+                    let (exe, args) = parent_info
+                        .map(|p| (p.executable.clone(), p.command.args().to_vec()))
+                        .unwrap_or_default();
+                    out.events.push(LiveEvent::ProcessStarted(process_info(
+                        session_id, *child, *parent, &exe, &args, *ts,
+                    )));
+                }
+            }
+            SensorEvent::Exec {
+                ts,
+                pid,
+                ppid,
+                executable,
+                args,
+                cwd,
+            } => {
+                if *pid == self.own_pid {
+                    return out;
+                }
+                let joined = self.session_of(*pid).or_else(|| self.session_of(*ppid));
+                if let Some(session_id) = joined {
+                    out.events.push(LiveEvent::ProcessStarted(process_info(
+                        session_id, *pid, *ppid, executable, args, *ts,
+                    )));
+                    if let Some(access) = self.access(
+                        session_id,
+                        *ts,
+                        *pid,
+                        executable,
+                        AccessKind::Exec,
+                        executable,
+                        None,
+                        false,
+                    ) {
+                        out.freeze = self.freeze_request(&access);
+                        out.events.push(LiveEvent::Access(access));
+                    }
+                } else if let Some(agent) = self.config.match_agent(executable, args) {
+                    out.events.extend(self.start_session(
+                        agent.name,
+                        *pid,
+                        *ppid,
+                        executable,
+                        args,
+                        cwd.clone(),
+                        *ts,
+                        false,
+                    ));
+                }
+            }
+            SensorEvent::Exit { ts, pid } => {
+                if let Some(session_id) = self.session_of(*pid) {
+                    out.events.push(LiveEvent::ProcessExited {
+                        session_id,
+                        pid: *pid,
+                        ts: *ts,
+                    });
+                    let session = &self.sessions[&session_id];
+                    if session.live.len() == 1 && session.live.contains_key(pid) {
+                        out.events.push(LiveEvent::SessionEnded {
+                            session_id,
+                            ts: *ts,
+                        });
+                    }
+                }
+            }
+            SensorEvent::File {
+                ts,
+                pid,
+                ppid,
+                executable,
+                kind,
+                path,
+                to_path,
+                is_dir,
+            } => {
+                if *pid == self.own_pid {
+                    return out;
+                }
+                let session_id = match self.session_of(*pid) {
+                    Some(id) => id,
+                    // A child whose fork/exec was missed (e.g. it started
+                    // between the snapshot and the first live event).
+                    None => match self.session_of(*ppid) {
+                        Some(id) => {
+                            out.events.push(LiveEvent::ProcessStarted(process_info(
+                                id,
+                                *pid,
+                                *ppid,
+                                executable,
+                                &[],
+                                *ts,
+                            )));
+                            id
+                        }
+                        None => return out,
+                    },
+                };
+                for event in &out.events {
+                    self.apply(event);
+                }
+                let applied = out.events.len();
+                if let Some(access) = self.access(
+                    session_id,
+                    *ts,
+                    *pid,
+                    executable,
+                    *kind,
+                    path,
+                    to_path.as_deref(),
+                    *is_dir,
+                ) {
+                    out.freeze = self.freeze_request(&access);
+                    out.events.push(LiveEvent::Access(access));
+                } else {
+                    self.bump_repeat(session_id, *ts, *pid, *kind, path);
+                }
+                for event in &out.events[applied..] {
+                    self.apply(event);
+                }
+                return out;
+            }
+        }
+        for event in &out.events {
+            self.apply(event);
+        }
+        out
+    }
+
+    /// Record that a session was frozen (or that freezing it failed).
+    pub fn paused(&mut self, request: FreezeRequest, result: Result<(), String>) -> LiveEvent {
+        let event = match result {
+            Ok(()) => LiveEvent::SessionPaused {
+                session_id: request.session_id,
+                ts: request.access.ts,
+                access: Box::new(request.access),
+            },
+            Err(e) => LiveEvent::SessionResumed {
+                session_id: request.session_id,
+                ts: request.access.ts,
+                how: format!("freeze failed: {e}"),
+            },
+        };
+        self.apply(&event);
+        event
+    }
+
+    /// Update state from one event. Unknown sessions are created on the fly
+    /// only by `SessionStarted`; other events for them are ignored.
+    pub fn apply(&mut self, event: &LiveEvent) {
+        match event {
+            LiveEvent::SessionStarted(info) => {
+                if !self.sessions.contains_key(&info.id) {
+                    self.order.push(info.id);
+                }
+                self.sessions
+                    .entry(info.id)
+                    .or_insert_with(|| Session::new(info.clone()));
+            }
+            LiveEvent::SessionEnded { session_id, ts } => {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.info.ended_at.get_or_insert(*ts);
+                    for pid in s.live.drain().map(|(pid, _)| pid) {
+                        self.pids.remove(&pid);
+                    }
+                }
+            }
+            LiveEvent::ProcessStarted(p) => {
+                let Some(s) = self.sessions.get_mut(&p.session_id) else {
+                    return;
+                };
+                // An exec in a known process replaces its image in place.
+                if let Some(&i) = s.live.get(&p.pid) {
+                    let existing = &mut s.processes[i];
+                    existing.executable = p.executable.clone();
+                    existing.command = p.command.clone();
+                } else {
+                    s.live.insert(p.pid, s.processes.len());
+                    s.processes.push(p.clone());
+                }
+                s.info.ended_at = None;
+                self.pids.insert(p.pid, p.session_id);
+            }
+            LiveEvent::ProcessExited {
+                session_id,
+                pid,
+                ts,
+            } => {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if let Some(i) = s.live.remove(pid) {
+                        s.processes[i].exited_at = Some(*ts);
+                    }
+                }
+                if self.pids.get(pid) == Some(session_id) {
+                    self.pids.remove(pid);
+                }
+            }
+            LiveEvent::Access(a) => {
+                if let Some(s) = self.sessions.get_mut(&a.session_id) {
+                    record(s, a);
+                }
+            }
+            LiveEvent::SessionPaused {
+                session_id, access, ..
+            } => {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.paused = Some((**access).clone());
+                }
+            }
+            LiveEvent::SessionResumed { session_id, .. } => {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.paused = None;
+                }
+            }
+            LiveEvent::SensorStatus { .. } | LiveEvent::Unknown => {}
+        }
+    }
+
+    /// After restoring a journal, sessions still marked as running weren't
+    /// seen to end; close them at their last known activity.
+    pub fn close_restored(&mut self) -> Vec<LiveEvent> {
+        let mut out = Vec::new();
+        for s in self.sessions.values() {
+            if s.info.ended_at.is_none() {
+                let last = s.recent.back().map(|a| a.ts).unwrap_or(s.info.started_at);
+                out.push(LiveEvent::SessionEnded {
+                    session_id: s.info.id,
+                    ts: last,
+                });
+            }
+        }
+        for event in &out {
+            self.apply(event);
+        }
+        out
+    }
+
+    fn process(&self, session_id: SessionId, pid: i32) -> Option<&ProcessInfo> {
+        let s = self.sessions.get(&session_id)?;
+        s.live.get(&pid).map(|&i| &s.processes[i])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_session(
+        &self,
+        agent: String,
+        pid: i32,
+        ppid: i32,
+        executable: &str,
+        args: &[String],
+        cwd: Option<String>,
+        ts: i64,
+        joined_late: bool,
+    ) -> [LiveEvent; 2] {
+        let id = Uuid::now_v7();
+        [
+            LiveEvent::SessionStarted(SessionInfo {
+                id,
+                agent,
+                root_pid: pid,
+                executable: executable.to_string(),
+                command: Command::redacted(args),
+                cwd,
+                started_at: ts,
+                ended_at: None,
+                joined_late,
+            }),
+            LiveEvent::ProcessStarted(process_info(id, pid, ppid, executable, args, ts)),
+        ]
+    }
+
+    /// Build the access for a file event, or `None` if it is noise or a
+    /// repeat of the session's previous access.
+    #[allow(clippy::too_many_arguments)]
+    fn access(
+        &self,
+        session_id: SessionId,
+        ts: i64,
+        pid: i32,
+        executable: &str,
+        kind: AccessKind,
+        path: &str,
+        to_path: Option<&str>,
+        is_dir: bool,
+    ) -> Option<Access> {
+        if path.is_empty() {
+            return None;
+        }
+        let protected = self
+            .config
+            .protected(path)
+            .or_else(|| to_path.and_then(|p| self.config.protected(p)));
+        if protected.is_none()
+            && self.config.ignored(path)
+            && to_path.is_none_or(|p| self.config.ignored(p))
+        {
+            return None;
+        }
+        let session = self.sessions.get(&session_id)?;
+        if let Some((last_pid, last_kind, last_path, last_ts)) = &session.last {
+            if *last_pid == pid
+                && *last_kind == kind
+                && last_path == path
+                && ts - last_ts < REPEAT_WINDOW_MS
+                && to_path.is_none()
+            {
+                return None;
+            }
+        }
+        let process = self
+            .process(session_id, pid)
+            .map(|p| p.executable.as_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or(executable);
+        Some(Access {
+            session_id,
+            ts,
+            pid,
+            process: basename(process).to_string(),
+            kind,
+            path: path.to_string(),
+            to_path: to_path.map(String::from),
+            is_dir,
+            protected,
+        })
+    }
+
+    fn bump_repeat(
+        &mut self,
+        session_id: SessionId,
+        ts: i64,
+        pid: i32,
+        kind: AccessKind,
+        path: &str,
+    ) {
+        let Some(s) = self.sessions.get_mut(&session_id) else {
+            return;
+        };
+        let is_repeat = s
+            .last
+            .as_ref()
+            .is_some_and(|(p, k, last_path, _)| *p == pid && *k == kind && last_path == path);
+        if !is_repeat {
+            return;
+        }
+        if let Some(stats) = s.paths.get_mut(path) {
+            *stats.counts.entry(kind).or_default() += 1;
+            stats.last_ts = stats.last_ts.max(ts);
+        }
+    }
+
+    fn freeze_request(&self, access: &Access) -> Option<FreezeRequest> {
+        let hit = access.protected.as_ref()?;
+        if hit.action == RuleAction::Alert {
+            return None;
+        }
+        let session = self.sessions.get(&access.session_id)?;
+        if session.paused.is_some() {
+            return None;
+        }
+        Some(FreezeRequest {
+            session_id: access.session_id,
+            pids: session
+                .live_pids()
+                .into_iter()
+                .chain(std::iter::once(access.pid))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|&pid| pid > 1 && pid != self.own_pid)
+                .collect(),
+            access: access.clone(),
+        })
+    }
+}
+
+fn record(s: &mut Session, a: &Access) {
+    s.last = Some((a.pid, a.kind, a.path.clone(), a.ts));
+    let new_path = !s.paths.contains_key(&a.path);
+    if new_path && s.paths.len() >= PATHS_CAP && a.protected.is_none() {
+        s.dropped_paths += 1;
+    } else {
+        let stats = s.paths.entry(a.path.clone()).or_insert_with(|| PathStats {
+            first_ts: a.ts,
+            last_ts: a.ts,
+            ..Default::default()
+        });
+        *stats.counts.entry(a.kind).or_default() += 1;
+        stats.first_ts = stats.first_ts.min(a.ts);
+        stats.last_ts = stats.last_ts.max(a.ts);
+        stats.is_dir |= a.is_dir;
+        if stats.protected.is_none() {
+            stats.protected = a.protected.as_ref().map(|h| h.rule.clone());
+        }
+        if stats.processes.len() < PATH_PROCESSES_CAP {
+            stats.processes.insert(a.process.clone());
+        }
+    }
+    if let Some(to) = &a.to_path {
+        let stats = s.paths.entry(to.clone()).or_insert_with(|| PathStats {
+            first_ts: a.ts,
+            last_ts: a.ts,
+            ..Default::default()
+        });
+        *stats.counts.entry(AccessKind::Create).or_default() += 1;
+        stats.last_ts = stats.last_ts.max(a.ts);
+        stats.is_dir |= a.is_dir;
+    }
+    if s.recent.len() == RECENT_CAP {
+        s.recent.pop_front();
+    }
+    s.recent.push_back(a.clone());
+    if a.protected.is_some() {
+        s.alerts.push(a.clone());
+    }
+}
+
+fn process_info(
+    session_id: SessionId,
+    pid: i32,
+    ppid: i32,
+    executable: &str,
+    args: &[String],
+    ts: i64,
+) -> ProcessInfo {
+    ProcessInfo {
+        session_id,
+        pid,
+        ppid,
+        executable: executable.to_string(),
+        command: Command::redacted(args),
+        started_at: ts,
+        exited_at: None,
+    }
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ConfigFile, ProtectRule};
+
+    const HOME: &str = "/Users/me";
+    const CLAUDE: &str = "/Users/me/.local/share/claude/versions/2.1.296";
+
+    fn engine() -> Engine {
+        let file = ConfigFile {
+            protect: vec![ProtectRule {
+                name: "Client work".into(),
+                paths: vec!["~/clients/**".into()],
+                except: vec![],
+                action: RuleAction::Pause,
+            }],
+            ..Default::default()
+        };
+        Engine::new(Config::compile(file, HOME).unwrap())
+    }
+
+    fn exec(ts: i64, pid: i32, ppid: i32, exe: &str, args: &[&str]) -> SensorEvent {
+        SensorEvent::Exec {
+            ts,
+            pid,
+            ppid,
+            executable: exe.into(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            cwd: Some("/Users/me/code/app".into()),
+        }
+    }
+
+    fn file(ts: i64, pid: i32, kind: AccessKind, path: &str) -> SensorEvent {
+        SensorEvent::File {
+            ts,
+            pid,
+            ppid: 1,
+            executable: "/bin/cat".into(),
+            kind,
+            path: path.into(),
+            to_path: None,
+            is_dir: kind == AccessKind::List,
+        }
+    }
+
+    fn start_claude(e: &mut Engine) -> SessionId {
+        let out = e.handle(&exec(1_000, 100, 50, CLAUDE, &["claude"]));
+        match &out.events[0] {
+            LiveEvent::SessionStarted(info) => info.id,
+            other => panic!("expected a session, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_exec_starts_a_session_and_children_join() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        e.handle(&SensorEvent::Fork {
+            ts: 1_100,
+            parent: 100,
+            child: 101,
+        });
+        e.handle(&exec(1_101, 101, 100, "/usr/bin/git", &["git", "status"]));
+        e.handle(&file(
+            1_200,
+            101,
+            AccessKind::Read,
+            "/Users/me/code/app/.git/HEAD",
+        ));
+        e.handle(&file(
+            1_300,
+            100,
+            AccessKind::List,
+            "/Users/me/code/app/src",
+        ));
+
+        let s = e.session(&id).unwrap();
+        assert_eq!(s.info.agent, "Claude Code");
+        assert_eq!(s.live_pids(), vec![100, 101]);
+        assert_eq!(s.processes[1].executable, "/usr/bin/git");
+        assert!(s.paths.contains_key("/usr/bin/git"), "exec is recorded");
+        let head = &s.paths["/Users/me/code/app/.git/HEAD"];
+        assert_eq!(head.counts[&AccessKind::Read], 1);
+        assert!(head.processes.contains("git"));
+        assert!(s.paths["/Users/me/code/app/src"].is_dir);
+    }
+
+    #[test]
+    fn unrelated_processes_are_ignored() {
+        let mut e = engine();
+        start_claude(&mut e);
+        let out = e.handle(&file(1_200, 999, AccessKind::Read, "/Users/me/.ssh/id_rsa"));
+        assert!(out.events.is_empty());
+        let out = e.handle(&exec(1_300, 998, 1, "/bin/cat", &["cat", "claude"]));
+        assert!(out.events.is_empty());
+    }
+
+    #[test]
+    fn protected_access_alerts_and_pause_rules_request_a_freeze() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        let out = e.handle(&file(
+            1_200,
+            100,
+            AccessKind::Read,
+            "/Users/me/code/app/.env",
+        ));
+        assert!(out.freeze.is_none(), "default rules only alert");
+        let out = e.handle(&file(
+            1_300,
+            100,
+            AccessKind::Read,
+            "/Users/me/clients/acme/plan.md",
+        ));
+        let freeze = out.freeze.expect("pause rule");
+        assert_eq!(freeze.pids, vec![100]);
+        let event = e.paused(freeze, Ok(()));
+        assert!(matches!(event, LiveEvent::SessionPaused { .. }));
+
+        let s = e.session(&id).unwrap();
+        assert_eq!(s.alerts.len(), 2);
+        assert_eq!(
+            s.paths["/Users/me/code/app/.env"].protected.as_deref(),
+            Some("Environment files")
+        );
+        assert!(s.paused.is_some());
+        // Already frozen: no second request.
+        let out = e.handle(&file(
+            1_400,
+            100,
+            AccessKind::Read,
+            "/Users/me/clients/acme/b.md",
+        ));
+        assert!(out.freeze.is_none());
+    }
+
+    #[test]
+    fn ignored_paths_and_repeats_are_not_in_the_feed() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        let out = e.handle(&file(
+            1_200,
+            100,
+            AccessKind::Read,
+            "/System/Library/x.dylib",
+        ));
+        assert!(out.events.is_empty());
+        e.handle(&file(
+            1_300,
+            100,
+            AccessKind::Read,
+            "/Users/me/code/app/a.ts",
+        ));
+        let out = e.handle(&file(
+            1_400,
+            100,
+            AccessKind::Read,
+            "/Users/me/code/app/a.ts",
+        ));
+        assert!(out.events.is_empty(), "repeat within the window");
+        e.handle(&file(
+            9_000,
+            100,
+            AccessKind::Read,
+            "/Users/me/code/app/a.ts",
+        ));
+        let s = e.session(&id).unwrap();
+        assert_eq!(
+            s.paths["/Users/me/code/app/a.ts"].counts[&AccessKind::Read],
+            3
+        );
+        assert_eq!(s.recent.len(), 2);
+    }
+
+    #[test]
+    fn session_ends_when_its_last_process_exits() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        e.handle(&SensorEvent::Fork {
+            ts: 1_100,
+            parent: 100,
+            child: 101,
+        });
+        e.handle(&SensorEvent::Exit {
+            ts: 2_000,
+            pid: 100,
+        });
+        assert!(e.session(&id).unwrap().info.ended_at.is_none());
+        let out = e.handle(&SensorEvent::Exit {
+            ts: 3_000,
+            pid: 101,
+        });
+        assert!(out
+            .events
+            .iter()
+            .any(|ev| matches!(ev, LiveEvent::SessionEnded { ts: 3_000, .. })));
+        assert_eq!(e.session(&id).unwrap().info.ended_at, Some(3_000));
+        assert_eq!(e.session_of(101), None);
+    }
+
+    #[test]
+    fn reused_pid_is_not_misattributed() {
+        let mut e = engine();
+        start_claude(&mut e);
+        e.handle(&SensorEvent::Fork {
+            ts: 1_100,
+            parent: 100,
+            child: 101,
+        });
+        // Exit of 101 missed; an unrelated parent forks a new 101.
+        e.handle(&SensorEvent::Fork {
+            ts: 5_000,
+            parent: 7,
+            child: 101,
+        });
+        assert_eq!(e.session_of(101), None);
+    }
+
+    #[test]
+    fn seed_picks_up_running_agents_and_children() {
+        let mut e = engine();
+        let running = [
+            RunningProcess {
+                pid: 100,
+                ppid: 50,
+                executable: CLAUDE.into(),
+                args: vec!["claude".into()],
+                cwd: Some("/Users/me/code".into()),
+                started_at: 10,
+            },
+            RunningProcess {
+                pid: 101,
+                ppid: 100,
+                executable: "/bin/zsh".into(),
+                args: vec!["zsh".into()],
+                cwd: None,
+                started_at: 20,
+            },
+            RunningProcess {
+                pid: 102,
+                ppid: 1,
+                executable: "/usr/bin/vim".into(),
+                args: vec!["vim".into()],
+                cwd: None,
+                started_at: 30,
+            },
+        ];
+        let events = e.seed(&running);
+        assert_eq!(events.len(), 3);
+        let s = e.sessions().next().unwrap();
+        assert!(s.info.joined_late);
+        assert_eq!(s.live_pids(), vec![100, 101]);
+        assert_eq!(e.session_of(102), None);
+    }
+
+    #[test]
+    fn journal_replay_rebuilds_the_same_state() {
+        let mut live = engine();
+        let id = start_claude(&mut live);
+        let mut log = vec![];
+        for ev in [
+            file(1_200, 100, AccessKind::Read, "/Users/me/code/app/a.ts"),
+            file(1_300, 100, AccessKind::Write, "/Users/me/code/app/a.ts"),
+            file(1_400, 100, AccessKind::Read, "/Users/me/.aws/credentials"),
+        ] {
+            log.extend(live.handle(&ev).events);
+        }
+        let mut restored = engine();
+        restored.apply(&LiveEvent::SessionStarted(
+            live.session(&id).unwrap().info.clone(),
+        ));
+        restored.apply(&LiveEvent::ProcessStarted(
+            live.session(&id).unwrap().processes[0].clone(),
+        ));
+        log.iter().for_each(|ev| restored.apply(ev));
+        let (a, b) = (live.session(&id).unwrap(), restored.session(&id).unwrap());
+        assert_eq!(a.paths, b.paths);
+        assert_eq!(a.alerts, b.alerts);
+        let closed = restored.close_restored();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(restored.session(&id).unwrap().info.ended_at, Some(1_400));
+    }
+}

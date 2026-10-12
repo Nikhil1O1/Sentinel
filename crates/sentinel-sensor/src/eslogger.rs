@@ -171,11 +171,7 @@ pub fn parse_line(line: &str) -> Result<Vec<SensorEvent>, ParseError> {
     let ts = parse_time(msg.time.as_deref());
     let pid = msg.process.audit_token.pid;
     let ppid = msg.process.ppid;
-    let executable = msg
-        .process
-        .executable
-        .map(|f| f.path)
-        .unwrap_or_default();
+    let executable = msg.process.executable.map(|f| f.path).unwrap_or_default();
     let file = |kind, path: String, to_path, is_dir| SensorEvent::File {
         ts,
         pid,
@@ -361,7 +357,10 @@ mod tests {
             10,
             1,
             "/bin/cat",
-            &format!(r#"{{"open":{{"fflag":1,"file":{}}}}}"#, file_json("/p/.env", REG)),
+            &format!(
+                r#"{{"open":{{"fflag":1,"file":{}}}}}"#,
+                file_json("/p/.env", REG)
+            ),
         ))
         .unwrap();
         assert_eq!(
@@ -385,7 +384,10 @@ mod tests {
             10,
             1,
             "/usr/bin/vim",
-            &format!(r#"{{"open":{{"fflag":3,"file":{}}}}}"#, file_json("/p/a.txt", REG)),
+            &format!(
+                r#"{{"open":{{"fflag":3,"file":{}}}}}"#,
+                file_json("/p/a.txt", REG)
+            ),
         ))
         .unwrap();
         let kinds: Vec<_> = events
@@ -404,7 +406,10 @@ mod tests {
             10,
             1,
             "/bin/ls",
-            &format!(r#"{{"open":{{"fflag":1,"file":{}}}}}"#, file_json("/p/src", DIR)),
+            &format!(
+                r#"{{"open":{{"fflag":1,"file":{}}}}}"#,
+                file_json("/p/src", DIR)
+            ),
         ))
         .unwrap();
         assert!(events.is_empty());
@@ -526,7 +531,11 @@ mod tests {
         .unwrap();
         assert!(matches!(
             &unlink[..],
-            [SensorEvent::File { kind: AccessKind::Delete, is_dir: true, .. }]
+            [SensorEvent::File {
+                kind: AccessKind::Delete,
+                is_dir: true,
+                ..
+            }]
         ));
         let readdir = parse_line(&line(
             10,
@@ -537,18 +546,28 @@ mod tests {
         .unwrap();
         assert!(matches!(
             &readdir[..],
-            [SensorEvent::File { kind: AccessKind::List, is_dir: true, .. }]
+            [SensorEvent::File {
+                kind: AccessKind::List,
+                is_dir: true,
+                ..
+            }]
         ));
         let truncate = parse_line(&line(
             10,
             1,
             "/bin/zsh",
-            &format!(r#"{{"truncate":{{"target":{}}}}}"#, file_json("/p/log", REG)),
+            &format!(
+                r#"{{"truncate":{{"target":{}}}}}"#,
+                file_json("/p/log", REG)
+            ),
         ))
         .unwrap();
         assert!(matches!(
             &truncate[..],
-            [SensorEvent::File { kind: AccessKind::Write, .. }]
+            [SensorEvent::File {
+                kind: AccessKind::Write,
+                ..
+            }]
         ));
     }
 
@@ -564,7 +583,12 @@ mod tests {
         .unwrap();
         assert!(matches!(
             &events[..],
-            [SensorEvent::File { pid: 5, ppid: 0, kind: AccessKind::List, .. }]
+            [SensorEvent::File {
+                pid: 5,
+                ppid: 0,
+                kind: AccessKind::List,
+                ..
+            }]
         ));
     }
 

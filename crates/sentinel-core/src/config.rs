@@ -1,0 +1,541 @@
+//! Which programs count as AI agents, which paths are protected, and which
+//! are noise. Built-in defaults, optionally extended by a TOML file.
+
+use std::path::Path;
+
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use sentinel_model::{RuleAction, RuleHit};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("could not read {path}: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("invalid config: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("invalid pattern {pattern:?} in {rule:?}: {source}")]
+    Pattern {
+        rule: String,
+        pattern: String,
+        source: globset::Error,
+    },
+}
+
+/// The config file as written by the user.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigFile {
+    /// Drop the built-in agents, protected paths and ignore list instead of
+    /// extending them.
+    #[serde(default)]
+    pub replace_defaults: bool,
+    #[serde(default, rename = "agent")]
+    pub agents: Vec<AgentRule>,
+    #[serde(default, rename = "protect")]
+    pub protect: Vec<ProtectRule>,
+    #[serde(default)]
+    pub ignore: Vec<String>,
+}
+
+/// A program that starts an AI session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRule {
+    pub name: String,
+    /// A bare name matches the executable's basename, `argv[0]`'s basename, or
+    /// the script an interpreter runs (`node …/codex`). A pattern containing
+    /// `/` is a glob over the executable's full path.
+    #[serde(rename = "match")]
+    pub matches: Vec<String>,
+}
+
+impl AgentRule {
+    fn from_raw(name: &str, patterns: &[&str]) -> Self {
+        Self {
+            name: name.to_string(),
+            matches: patterns.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectRule {
+    pub name: String,
+    pub paths: Vec<String>,
+    /// Patterns inside `paths` that are not protected (e.g. `.env.example`).
+    #[serde(default)]
+    pub except: Vec<String>,
+    #[serde(default)]
+    pub action: RuleAction,
+}
+
+const INTERPRETERS: &[&str] = &["node", "bun", "deno", "python", "python3", "ruby", "perl"];
+
+fn default_agents() -> Vec<AgentRule> {
+    vec![
+        AgentRule::from_raw(
+            "Claude Code",
+            &[
+                "claude",
+                "**/.local/share/claude/versions/*",
+                "**/@anthropic-ai/claude-code/**",
+            ],
+        ),
+        AgentRule::from_raw("Antigravity", &["agy"]),
+        AgentRule::from_raw("Codex", &["codex", "**/@openai/codex/**"]),
+        AgentRule::from_raw("Gemini CLI", &["gemini", "**/@google/gemini-cli/**"]),
+        AgentRule::from_raw("Cursor Agent", &["cursor-agent"]),
+        AgentRule::from_raw("Aider", &["aider"]),
+        AgentRule::from_raw("opencode", &["opencode"]),
+        AgentRule::from_raw("ChatGPT", &["/Applications/ChatGPT.app/**"]),
+        AgentRule::from_raw("Claude", &["/Applications/Claude.app/**"]),
+    ]
+}
+
+fn protect(name: &str, paths: &[&str], except: &[&str]) -> ProtectRule {
+    ProtectRule {
+        name: name.to_string(),
+        paths: paths.iter().map(|s| s.to_string()).collect(),
+        except: except.iter().map(|s| s.to_string()).collect(),
+        action: RuleAction::Alert,
+    }
+}
+
+fn default_protect() -> Vec<ProtectRule> {
+    vec![
+        protect("SSH keys", &["~/.ssh/**"], &["~/.ssh/known_hosts"]),
+        protect(
+            "Cloud credentials",
+            &[
+                "~/.aws/**",
+                "~/.config/gcloud/**",
+                "~/.azure/**",
+                "~/.kube/config",
+                "~/.docker/config.json",
+            ],
+            &[],
+        ),
+        protect(
+            "Environment files",
+            &["**/.env", "**/.env.*"],
+            &["**/.env.example", "**/.env.sample", "**/.env.template"],
+        ),
+        protect(
+            "Private keys",
+            &[
+                "**/*.pem",
+                "**/*.p12",
+                "**/*.pfx",
+                "**/id_rsa",
+                "**/id_ed25519",
+                "**/id_ecdsa",
+            ],
+            &[],
+        ),
+        protect(
+            "Registry and git tokens",
+            &[
+                "~/.npmrc",
+                "~/.pypirc",
+                "~/.netrc",
+                "~/.git-credentials",
+                "~/.config/gh/hosts.yml",
+            ],
+            &[],
+        ),
+        protect("Keychains", &["~/Library/Keychains/**"], &[]),
+        protect(
+            "Browser profiles",
+            &[
+                "~/Library/Application Support/Google/Chrome/**",
+                "~/Library/Application Support/BraveSoftware/**",
+                "~/Library/Application Support/Microsoft Edge/**",
+                "~/Library/Application Support/Firefox/**",
+                "~/Library/Safari/**",
+                "~/Library/Cookies/**",
+            ],
+            &[],
+        ),
+    ]
+}
+
+fn default_ignore() -> Vec<String> {
+    [
+        "/System/**",
+        "/usr/lib/**",
+        "/usr/libexec/**",
+        "/usr/share/**",
+        "/Library/Apple/**",
+        "/Library/Preferences/**",
+        "/private/var/db/**",
+        "/private/var/folders/**",
+        "/private/var/run/**",
+        "/private/etc/**",
+        "/dev/**",
+        "/Applications/*.app/Contents/**",
+        "/opt/homebrew/Cellar/**",
+        "/opt/homebrew/lib/**",
+        "/opt/homebrew/share/**",
+        "~/Library/Caches/**",
+        "~/Library/Preferences/**",
+        "~/.local/share/claude/**",
+        "**/.git/objects/**",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// Rules compiled for matching.
+pub struct Config {
+    pub file: ConfigFile,
+    home: String,
+    agents: Vec<CompiledAgent>,
+    protect: Vec<CompiledProtect>,
+    ignore: GlobSet,
+}
+
+struct CompiledAgent {
+    name: String,
+    names: Vec<String>,
+    paths: GlobSet,
+}
+
+struct CompiledProtect {
+    name: String,
+    action: RuleAction,
+    paths: GlobSet,
+    except: GlobSet,
+}
+
+/// What made a process an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentMatch {
+    pub name: String,
+}
+
+impl Config {
+    /// Built-in defaults only.
+    pub fn defaults(home: &str) -> Result<Self, ConfigError> {
+        Self::compile(ConfigFile::default(), home)
+    }
+
+    /// Load `path` if it exists, otherwise the defaults.
+    pub fn load(path: &Path, home: &str) -> Result<Self, ConfigError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::compile(toml::from_str(&text)?, home),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::defaults(home),
+            Err(source) => Err(ConfigError::Read {
+                path: path.display().to_string(),
+                source,
+            }),
+        }
+    }
+
+    pub fn compile(file: ConfigFile, home: &str) -> Result<Self, ConfigError> {
+        let home = home.trim_end_matches('/').to_string();
+        let (mut agents, mut protect, mut ignore) = if file.replace_defaults {
+            (vec![], vec![], vec![])
+        } else {
+            (default_agents(), default_protect(), default_ignore())
+        };
+        agents.extend(file.agents.iter().cloned());
+        protect.extend(file.protect.iter().cloned());
+        ignore.extend(file.ignore.iter().cloned());
+
+        let agents = agents
+            .into_iter()
+            .map(|rule| {
+                let (paths, names): (Vec<_>, Vec<_>) =
+                    rule.matches.iter().partition(|p| p.contains('/'));
+                Ok(CompiledAgent {
+                    paths: glob_set(&rule.name, &paths, &home)?,
+                    names: names.into_iter().cloned().collect(),
+                    name: rule.name,
+                })
+            })
+            .collect::<Result<_, ConfigError>>()?;
+        let protect = protect
+            .into_iter()
+            .map(|rule| {
+                Ok(CompiledProtect {
+                    paths: glob_set(&rule.name, &rule.paths, &home)?,
+                    except: glob_set(&rule.name, &rule.except, &home)?,
+                    action: rule.action,
+                    name: rule.name,
+                })
+            })
+            .collect::<Result<_, ConfigError>>()?;
+        let ignore = glob_set("ignore", &ignore, &home)?;
+        Ok(Self {
+            file,
+            home,
+            agents,
+            protect,
+            ignore,
+        })
+    }
+
+    pub fn home(&self) -> &str {
+        &self.home
+    }
+
+    /// Does this exec start an agent?
+    pub fn match_agent(&self, executable: &str, args: &[String]) -> Option<AgentMatch> {
+        let exe_name = basename(executable);
+        let argv0 = args.first().map(|a| basename(a));
+        let script = (INTERPRETERS.contains(&exe_name)
+            || argv0.is_some_and(|a| INTERPRETERS.contains(&a)))
+        .then(|| args.iter().skip(1).find(|a| !a.starts_with('-')))
+        .flatten();
+        self.agents.iter().find_map(|agent| {
+            let by_name = agent.names.iter().any(|n| {
+                n == exe_name
+                    || Some(n.as_str()) == argv0
+                    || script.is_some_and(|s| basename(s) == n)
+            });
+            let by_path =
+                agent.paths.is_match(executable) || script.is_some_and(|s| agent.paths.is_match(s));
+            (by_name || by_path).then(|| AgentMatch {
+                name: agent.name.clone(),
+            })
+        })
+    }
+
+    /// The first protected rule covering `path`.
+    pub fn protected(&self, path: &str) -> Option<RuleHit> {
+        self.protect.iter().find_map(|rule| {
+            (rule.paths.is_match(path) && !rule.except.is_match(path)).then(|| RuleHit {
+                rule: rule.name.clone(),
+                action: rule.action,
+            })
+        })
+    }
+
+    /// Noise that isn't recorded (unless it's also protected).
+    pub fn ignored(&self, path: &str) -> bool {
+        self.ignore.is_match(path)
+    }
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Compile patterns, expanding `~` and adding the `/private` spelling that
+/// macOS reports for `/tmp`, `/var` and `/etc`.
+fn glob_set(rule: &str, patterns: &[impl AsRef<str>], home: &str) -> Result<GlobSet, ConfigError> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        let pattern = pattern.as_ref();
+        for expanded in expand(pattern, home) {
+            builder.add(
+                compile_glob(&expanded).map_err(|source| ConfigError::Pattern {
+                    rule: rule.to_string(),
+                    pattern: pattern.to_string(),
+                    source,
+                })?,
+            );
+        }
+    }
+    builder.build().map_err(|source| ConfigError::Pattern {
+        rule: rule.to_string(),
+        pattern: "(set)".to_string(),
+        source,
+    })
+}
+
+fn compile_glob(pattern: &str) -> Result<Glob, globset::Error> {
+    GlobBuilder::new(pattern).literal_separator(true).build()
+}
+
+fn expand(pattern: &str, home: &str) -> Vec<String> {
+    let pattern = if pattern == "~" {
+        home.to_string()
+    } else if let Some(rest) = pattern.strip_prefix("~/") {
+        format!("{home}/{rest}")
+    } else {
+        pattern.to_string()
+    };
+    let mut out = vec![pattern.clone()];
+    for prefix in ["/tmp", "/var", "/etc"] {
+        if pattern == prefix || pattern.starts_with(&format!("{prefix}/")) {
+            out.push(format!("/private{pattern}"));
+        }
+    }
+    // `dir/**` should also match `dir` itself, so listing the directory counts.
+    if let Some(dir) = out[0].strip_suffix("/**") {
+        if !dir.is_empty() && !dir.ends_with("**") {
+            out.push(dir.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOME: &str = "/Users/me";
+
+    fn config() -> Config {
+        Config::defaults(HOME).unwrap()
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn detects_claude_native_install() {
+        let c = config();
+        let m = c.match_agent(
+            "/Users/me/.local/share/claude/versions/2.1.296",
+            &args(&["claude", "-p", "hi"]),
+        );
+        assert_eq!(m.unwrap().name, "Claude Code");
+    }
+
+    #[test]
+    fn detects_by_basename_and_interpreter_script() {
+        let c = config();
+        assert_eq!(
+            c.match_agent("/Users/me/.local/bin/agy", &args(&["agy"]))
+                .unwrap()
+                .name,
+            "Antigravity"
+        );
+        assert_eq!(
+            c.match_agent(
+                "/opt/homebrew/bin/node",
+                &args(&[
+                    "node",
+                    "/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js"
+                ])
+            )
+            .unwrap()
+            .name,
+            "Codex"
+        );
+        assert_eq!(
+            c.match_agent(
+                "/opt/homebrew/bin/node",
+                &args(&["node", "--no-warnings", "/usr/local/bin/gemini"])
+            )
+            .unwrap()
+            .name,
+            "Gemini CLI"
+        );
+    }
+
+    #[test]
+    fn does_not_match_arguments_of_ordinary_programs() {
+        let c = config();
+        assert!(c
+            .match_agent("/bin/cat", &args(&["cat", "claude"]))
+            .is_none());
+        assert!(c
+            .match_agent("/usr/bin/git", &args(&["git", "log"]))
+            .is_none());
+    }
+
+    #[test]
+    fn protected_paths() {
+        let c = config();
+        let rule = |p: &str| c.protected(p).map(|h| h.rule);
+        assert_eq!(
+            rule("/Users/me/.ssh/id_ed25519").as_deref(),
+            Some("SSH keys")
+        );
+        assert_eq!(rule("/Users/me/.ssh").as_deref(), Some("SSH keys"));
+        assert_eq!(rule("/Users/me/.ssh/known_hosts"), None);
+        assert_eq!(
+            rule("/Users/me/code/app/.env").as_deref(),
+            Some("Environment files")
+        );
+        assert_eq!(
+            rule("/Users/me/code/app/.env.local").as_deref(),
+            Some("Environment files")
+        );
+        assert_eq!(rule("/Users/me/code/app/.env.example"), None);
+        assert_eq!(
+            rule("/Users/me/.aws/credentials").as_deref(),
+            Some("Cloud credentials")
+        );
+        assert_eq!(rule("/Users/me/code/app/src/main.ts"), None);
+        // `~` is the configured home, not whatever user runs the process.
+        assert_eq!(
+            rule("/var/root/.ssh/id_rsa").as_deref(),
+            Some("Private keys")
+        );
+        assert_eq!(rule("/var/root/.ssh/config"), None);
+    }
+
+    #[test]
+    fn ignore_list() {
+        let c = config();
+        assert!(c.ignored("/System/Library/Frameworks/Foundation.framework/Foundation"));
+        assert!(c.ignored("/Users/me/code/app/.git/objects/ab/cdef"));
+        assert!(!c.ignored("/Users/me/code/app/.git/HEAD"));
+        assert!(!c.ignored("/Users/me/code/app/src/main.ts"));
+        assert!(c.ignored("/private/etc/hosts"));
+    }
+
+    #[test]
+    fn user_config_extends_and_private_prefix() {
+        let file: ConfigFile = toml::from_str(
+            r#"
+            ignore = ["/tmp/scratch/**"]
+
+            [[agent]]
+            name = "My agent"
+            match = ["my-agent"]
+
+            [[protect]]
+            name = "Client work"
+            paths = ["~/clients/**"]
+            action = "pause"
+            "#,
+        )
+        .unwrap();
+        let c = Config::compile(file, HOME).unwrap();
+        assert_eq!(
+            c.match_agent("/usr/local/bin/my-agent", &[]).unwrap().name,
+            "My agent"
+        );
+        let hit = c.protected("/Users/me/clients/acme/contract.pdf").unwrap();
+        assert_eq!(
+            (hit.rule.as_str(), hit.action),
+            ("Client work", RuleAction::Pause)
+        );
+        assert!(c.ignored("/private/tmp/scratch/x"));
+        // Defaults are still there.
+        assert!(c.protected("/Users/me/.ssh/id_rsa").is_some());
+    }
+
+    #[test]
+    fn replace_defaults_and_bad_input() {
+        let c = Config::compile(
+            ConfigFile {
+                replace_defaults: true,
+                ..Default::default()
+            },
+            HOME,
+        )
+        .unwrap();
+        assert!(c.protected("/Users/me/.ssh/id_rsa").is_none());
+        assert!(toml::from_str::<ConfigFile>("unknown_key = 1").is_err());
+        let bad = ConfigFile {
+            ignore: vec!["a[".into()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            Config::compile(bad, HOME),
+            Err(ConfigError::Pattern { .. })
+        ));
+    }
+}
