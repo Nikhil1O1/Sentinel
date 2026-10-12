@@ -1,0 +1,580 @@
+//! Parser for `eslogger --format json` output.
+//!
+//! `eslogger` mirrors Endpoint Security's `es_message_t` and is explicitly not
+//! a stable format, so only the fields Sentinel needs are declared and every
+//! one of them except the pid is optional. Notably, the exec event's `env`
+//! array (which routinely holds API keys) is never declared and so never read.
+
+use sentinel_model::{now_ms, AccessKind};
+use serde::de::IgnoredAny;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::SensorEvent;
+
+/// `fflag` bits from `<sys/fcntl.h>`; Endpoint Security reports the kernel's
+/// file flags, where `O_RDONLY`/`O_WRONLY`/`O_RDWR` become these bits.
+const FREAD: i64 = 0x1;
+const FWRITE: i64 = 0x2;
+const S_IFMT: u32 = 0o170000;
+const S_IFDIR: u32 = 0o040000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ParseError {
+    #[error("invalid eslogger JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0} event without a usable path")]
+    MissingPath(&'static str),
+}
+
+#[derive(Deserialize)]
+struct Message {
+    #[serde(default)]
+    time: Option<String>,
+    process: Process,
+    event: Event,
+}
+
+#[derive(Deserialize)]
+struct Process {
+    audit_token: AuditToken,
+    #[serde(default)]
+    ppid: i32,
+    #[serde(default)]
+    executable: Option<File>,
+}
+
+#[derive(Deserialize)]
+struct AuditToken {
+    pid: i32,
+}
+
+#[derive(Deserialize)]
+struct File {
+    path: String,
+    #[serde(default)]
+    stat: Option<Stat>,
+}
+
+impl File {
+    fn is_dir(&self) -> bool {
+        self.stat.as_ref().is_some_and(|s| is_dir_mode(s.st_mode))
+    }
+}
+
+#[derive(Deserialize)]
+struct Stat {
+    #[serde(default)]
+    st_mode: u32,
+}
+
+/// Exactly one of these is present per message; unknown event types leave
+/// them all empty and the message is ignored.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Event {
+    open: Option<Open>,
+    exec: Option<Exec>,
+    fork: Option<Fork>,
+    exit: Option<IgnoredAny>,
+    create: Option<Create>,
+    rename: Option<Rename>,
+    unlink: Option<Target>,
+    readdir: Option<Target>,
+    truncate: Option<Target>,
+}
+
+#[derive(Deserialize)]
+struct Open {
+    #[serde(default)]
+    fflag: i64,
+    file: File,
+}
+
+#[derive(Deserialize)]
+struct Exec {
+    target: Process,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    cwd: Option<File>,
+}
+
+#[derive(Deserialize)]
+struct Fork {
+    child: Process,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    target: File,
+}
+
+// `destination` is a C union; it is kept as raw JSON and probed for both arms.
+#[derive(Deserialize)]
+struct Create {
+    #[serde(default)]
+    destination: Value,
+}
+
+#[derive(Deserialize)]
+struct Rename {
+    source: File,
+    #[serde(default)]
+    destination: Value,
+}
+
+fn is_dir_mode(mode: u32) -> bool {
+    mode & S_IFMT == S_IFDIR
+}
+
+fn parse_time(time: Option<&str>) -> i64 {
+    time.and_then(|t| {
+        time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+    })
+    .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64)
+    .unwrap_or_else(now_ms)
+}
+
+/// Resolve a create/rename `destination` union: either `existing_file`
+/// (`{path, stat}`) or `new_path` (`{dir: {path}, filename, mode}`).
+fn destination(value: &Value) -> Option<(String, bool)> {
+    if let Some(file) = value.get("existing_file") {
+        let path = file.get("path")?.as_str()?.to_string();
+        let mode = file.pointer("/stat/st_mode").and_then(Value::as_u64);
+        return Some((path, mode.is_some_and(|m| is_dir_mode(m as u32))));
+    }
+    if let Some(new_path) = value.get("new_path") {
+        let dir = new_path.pointer("/dir/path")?.as_str()?;
+        let filename = new_path.get("filename")?.as_str()?;
+        let mode = new_path.get("mode").and_then(Value::as_u64);
+        return Some((
+            join(dir, filename),
+            mode.is_some_and(|m| is_dir_mode(m as u32)),
+        ));
+    }
+    None
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// Parse one JSON line. Returns no events for event types Sentinel doesn't
+/// use, and two for a read-write open.
+pub fn parse_line(line: &str) -> Result<Vec<SensorEvent>, ParseError> {
+    let msg: Message = serde_json::from_str(line)?;
+    let ts = parse_time(msg.time.as_deref());
+    let pid = msg.process.audit_token.pid;
+    let ppid = msg.process.ppid;
+    let executable = msg
+        .process
+        .executable
+        .map(|f| f.path)
+        .unwrap_or_default();
+    let file = |kind, path: String, to_path, is_dir| SensorEvent::File {
+        ts,
+        pid,
+        ppid,
+        executable: executable.clone(),
+        kind,
+        path,
+        to_path,
+        is_dir,
+    };
+
+    let event = msg.event;
+    let events = if let Some(open) = event.open {
+        // Opening a directory is how listing, `chdir` and `stat`-like calls
+        // start; actual listings arrive as `readdir`.
+        if open.file.is_dir() {
+            vec![]
+        } else {
+            let mut out = Vec::new();
+            if open.fflag & FREAD != 0 {
+                out.push(file(AccessKind::Read, open.file.path.clone(), None, false));
+            }
+            if open.fflag & FWRITE != 0 {
+                out.push(file(AccessKind::Write, open.file.path, None, false));
+            }
+            out
+        }
+    } else if let Some(exec) = event.exec {
+        vec![SensorEvent::Exec {
+            ts,
+            pid: exec.target.audit_token.pid,
+            ppid: exec.target.ppid,
+            executable: exec.target.executable.map(|f| f.path).unwrap_or_default(),
+            args: exec.args.unwrap_or_default(),
+            cwd: exec.cwd.map(|f| f.path),
+        }]
+    } else if let Some(fork) = event.fork {
+        vec![SensorEvent::Fork {
+            ts,
+            parent: pid,
+            child: fork.child.audit_token.pid,
+        }]
+    } else if event.exit.is_some() {
+        vec![SensorEvent::Exit { ts, pid }]
+    } else if let Some(create) = event.create {
+        let (path, is_dir) =
+            destination(&create.destination).ok_or(ParseError::MissingPath("create"))?;
+        vec![file(AccessKind::Create, path, None, is_dir)]
+    } else if let Some(rename) = event.rename {
+        let to = destination(&rename.destination).map(|(path, _)| path);
+        let is_dir = rename.source.is_dir();
+        vec![file(AccessKind::Rename, rename.source.path, to, is_dir)]
+    } else if let Some(unlink) = event.unlink {
+        let is_dir = unlink.target.is_dir();
+        vec![file(AccessKind::Delete, unlink.target.path, None, is_dir)]
+    } else if let Some(readdir) = event.readdir {
+        vec![file(AccessKind::List, readdir.target.path, None, true)]
+    } else if let Some(truncate) = event.truncate {
+        vec![file(AccessKind::Write, truncate.target.path, None, false)]
+    } else {
+        vec![]
+    };
+    Ok(events)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) mod live {
+    use std::io::{BufReader, Read};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use crate::{EventSource, SensorError, SensorEvent, SourceStats, StopHandle};
+
+    /// Events Sentinel subscribes to. `write` is left out on purpose (one
+    /// event per `write()` call); opens for writing and truncates cover it.
+    pub const ESLOGGER_EVENTS: &[&str] = &[
+        "exec", "fork", "exit", "open", "create", "rename", "unlink", "readdir", "truncate",
+    ];
+
+    /// Cap on stderr kept for error messages.
+    const STDERR_CAP: usize = 8 * 1024;
+
+    pub struct EsloggerSource {
+        program: String,
+        child: Arc<Mutex<Option<Child>>>,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl EsloggerSource {
+        pub fn new(program: &str) -> Self {
+            Self {
+                program: program.to_string(),
+                child: Arc::new(Mutex::new(None)),
+                stopped: Arc::new(AtomicBool::new(false)),
+            }
+        }
+    }
+
+    impl EventSource for EsloggerSource {
+        fn run(
+            &mut self,
+            sink: &mut dyn FnMut(SensorEvent),
+            on_unparsed: &mut dyn FnMut(&str),
+        ) -> Result<SourceStats, SensorError> {
+            let mut child = Command::new(&self.program)
+                .args(ESLOGGER_EVENTS)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|source| SensorError::Spawn {
+                    program: self.program.clone(),
+                    source,
+                })?;
+            let stdout = child.stdout.take().expect("stdout is piped");
+            let stderr = child.stderr.take().expect("stderr is piped");
+            *self.child.lock().unwrap() = Some(child);
+
+            let stderr_reader = std::thread::spawn(move || {
+                let mut kept = Vec::new();
+                let _ = stderr.take(STDERR_CAP as u64).read_to_end(&mut kept);
+                String::from_utf8_lossy(&kept).trim().to_string()
+            });
+
+            let stats =
+                crate::read_eslogger_lines(BufReader::new(stdout), &mut *sink, &mut *on_unparsed);
+
+            let status = self
+                .child
+                .lock()
+                .unwrap()
+                .take()
+                .map(|mut c| c.wait())
+                .transpose()?;
+            let stderr = stderr_reader.join().unwrap_or_default();
+            let stats = stats?;
+            match status {
+                Some(status) if !status.success() && !self.stopped.load(Ordering::SeqCst) => {
+                    Err(SensorError::Exited {
+                        program: self.program.clone(),
+                        status: status.to_string(),
+                        stderr,
+                    })
+                }
+                _ => Ok(stats),
+            }
+        }
+
+        fn stop_handle(&self) -> StopHandle {
+            let child = Arc::clone(&self.child);
+            let stopped = Arc::clone(&self.stopped);
+            StopHandle::new(move || {
+                stopped.store(true, Ordering::SeqCst);
+                if let Some(child) = child.lock().unwrap().as_mut() {
+                    let _ = child.kill();
+                }
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(process_pid: i32, ppid: i32, exe: &str, event: &str) -> String {
+        format!(
+            r#"{{"schema_version":1,"time":"2026-10-12T10:04:05.123456789Z","event_type":0,"process":{{"audit_token":{{"pid":{process_pid},"pidversion":3}},"ppid":{ppid},"executable":{{"path":"{exe}","path_truncated":false}}}},"event":{event}}}"#
+        )
+    }
+
+    fn file_json(path: &str, mode: u32) -> String {
+        format!(r#"{{"path":"{path}","path_truncated":false,"stat":{{"st_mode":{mode}}}}}"#)
+    }
+
+    const REG: u32 = 0o100644;
+    const DIR: u32 = 0o040755;
+
+    #[test]
+    fn open_read_only() {
+        let events = parse_line(&line(
+            10,
+            1,
+            "/bin/cat",
+            &format!(r#"{{"open":{{"fflag":1,"file":{}}}}}"#, file_json("/p/.env", REG)),
+        ))
+        .unwrap();
+        assert_eq!(
+            events,
+            [SensorEvent::File {
+                ts: 1_791_799_445_123,
+                pid: 10,
+                ppid: 1,
+                executable: "/bin/cat".into(),
+                kind: AccessKind::Read,
+                path: "/p/.env".into(),
+                to_path: None,
+                is_dir: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn open_read_write_yields_both_kinds() {
+        let events = parse_line(&line(
+            10,
+            1,
+            "/usr/bin/vim",
+            &format!(r#"{{"open":{{"fflag":3,"file":{}}}}}"#, file_json("/p/a.txt", REG)),
+        ))
+        .unwrap();
+        let kinds: Vec<_> = events
+            .iter()
+            .map(|e| match e {
+                SensorEvent::File { kind, .. } => *kind,
+                _ => panic!("expected file event"),
+            })
+            .collect();
+        assert_eq!(kinds, [AccessKind::Read, AccessKind::Write]);
+    }
+
+    #[test]
+    fn open_of_directory_is_ignored() {
+        let events = parse_line(&line(
+            10,
+            1,
+            "/bin/ls",
+            &format!(r#"{{"open":{{"fflag":1,"file":{}}}}}"#, file_json("/p/src", DIR)),
+        ))
+        .unwrap();
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn exec_reads_args_and_cwd_but_never_env() {
+        let event = format!(
+            r#"{{"exec":{{"target":{{"audit_token":{{"pid":20}},"ppid":10,"executable":{{"path":"/opt/homebrew/bin/rg"}}}},"args":["rg","TODO","src"],"env":["ANTHROPIC_API_KEY=sk-ant-secret"],"cwd":{}}}}}"#,
+            file_json("/p", DIR)
+        );
+        let events = parse_line(&line(20, 10, "/bin/zsh", &event)).unwrap();
+        assert_eq!(
+            events,
+            [SensorEvent::Exec {
+                ts: 1_791_799_445_123,
+                pid: 20,
+                ppid: 10,
+                executable: "/opt/homebrew/bin/rg".into(),
+                args: vec!["rg".into(), "TODO".into(), "src".into()],
+                cwd: Some("/p".into()),
+            }]
+        );
+        assert!(!format!("{events:?}").contains("sk-ant-secret"));
+    }
+
+    #[test]
+    fn fork_and_exit() {
+        let fork = parse_line(&line(
+            10,
+            1,
+            "/bin/zsh",
+            r#"{"fork":{"child":{"audit_token":{"pid":11},"ppid":10,"executable":{"path":"/bin/zsh"}}}}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            fork,
+            [SensorEvent::Fork {
+                ts: 1_791_799_445_123,
+                parent: 10,
+                child: 11
+            }]
+        );
+        let exit = parse_line(&line(11, 10, "/bin/zsh", r#"{"exit":{"stat":0}}"#)).unwrap();
+        assert_eq!(
+            exit,
+            [SensorEvent::Exit {
+                ts: 1_791_799_445_123,
+                pid: 11
+            }]
+        );
+    }
+
+    #[test]
+    fn create_with_new_path_and_existing_file() {
+        let new_path = parse_line(&line(
+            10,
+            1,
+            "/bin/zsh",
+            &format!(
+                r#"{{"create":{{"destination_type":1,"destination":{{"new_path":{{"dir":{},"filename":"b.ts","mode":420}}}}}}}}"#,
+                file_json("/p/src", DIR)
+            ),
+        ))
+        .unwrap();
+        assert!(matches!(
+            &new_path[..],
+            [SensorEvent::File { kind: AccessKind::Create, path, is_dir: false, .. }] if path == "/p/src/b.ts"
+        ));
+
+        let existing = parse_line(&line(
+            10,
+            1,
+            "/bin/zsh",
+            &format!(
+                r#"{{"create":{{"destination_type":0,"destination":{{"existing_file":{}}}}}}}"#,
+                file_json("/p/src/c.ts", REG)
+            ),
+        ))
+        .unwrap();
+        assert!(matches!(
+            &existing[..],
+            [SensorEvent::File { kind: AccessKind::Create, path, .. }] if path == "/p/src/c.ts"
+        ));
+    }
+
+    #[test]
+    fn rename_records_destination() {
+        let events = parse_line(&line(
+            10,
+            1,
+            "/bin/mv",
+            &format!(
+                r#"{{"rename":{{"source":{},"destination_type":1,"destination":{{"new_path":{{"dir":{},"filename":"new.ts"}}}}}}}}"#,
+                file_json("/p/old.ts", REG),
+                file_json("/p/", DIR)
+            ),
+        ))
+        .unwrap();
+        assert!(matches!(
+            &events[..],
+            [SensorEvent::File { kind: AccessKind::Rename, path, to_path: Some(to), .. }]
+                if path == "/p/old.ts" && to == "/p/new.ts"
+        ));
+    }
+
+    #[test]
+    fn unlink_readdir_truncate() {
+        let unlink = parse_line(&line(
+            10,
+            1,
+            "/bin/rm",
+            &format!(
+                r#"{{"unlink":{{"target":{},"parent_dir":{}}}}}"#,
+                file_json("/p/tmp", DIR),
+                file_json("/p", DIR)
+            ),
+        ))
+        .unwrap();
+        assert!(matches!(
+            &unlink[..],
+            [SensorEvent::File { kind: AccessKind::Delete, is_dir: true, .. }]
+        ));
+        let readdir = parse_line(&line(
+            10,
+            1,
+            "/bin/ls",
+            &format!(r#"{{"readdir":{{"target":{}}}}}"#, file_json("/p/src", DIR)),
+        ))
+        .unwrap();
+        assert!(matches!(
+            &readdir[..],
+            [SensorEvent::File { kind: AccessKind::List, is_dir: true, .. }]
+        ));
+        let truncate = parse_line(&line(
+            10,
+            1,
+            "/bin/zsh",
+            &format!(r#"{{"truncate":{{"target":{}}}}}"#, file_json("/p/log", REG)),
+        ))
+        .unwrap();
+        assert!(matches!(
+            &truncate[..],
+            [SensorEvent::File { kind: AccessKind::Write, .. }]
+        ));
+    }
+
+    #[test]
+    fn unknown_events_and_missing_optional_fields() {
+        assert!(parse_line(&line(10, 1, "/bin/zsh", r#"{"mmap":{}}"#))
+            .unwrap()
+            .is_empty());
+        // No time, no ppid, no executable, no stat.
+        let events = parse_line(
+            r#"{"process":{"audit_token":{"pid":5}},"event":{"readdir":{"target":{"path":"/x"}}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            &events[..],
+            [SensorEvent::File { pid: 5, ppid: 0, kind: AccessKind::List, .. }]
+        ));
+    }
+
+    #[test]
+    fn malformed_lines_are_errors() {
+        assert!(parse_line("not json").is_err());
+        assert!(parse_line(r#"{"event":{}}"#).is_err());
+        assert!(matches!(
+            parse_line(&line(10, 1, "/bin/zsh", r#"{"create":{"destination":{}}}"#)),
+            Err(ParseError::MissingPath("create"))
+        ));
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "sentinel-sensor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sentinel-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
+thiserror = "2.0.21"
+time = { version = "0.3.41", features = ["parsing"] }

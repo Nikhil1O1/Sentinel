@@ -41,12 +41,14 @@ It runs on your machine only. Nothing is uploaded.
 | `ui/` | React + Tailwind web page served by `sentinel`. |
 
 ### Event source (macOS, phase 1)
-`sudo eslogger exec fork exit open close create rename unlink readdir truncate`.
+`sudo eslogger exec fork exit open create rename unlink readdir truncate`.
 Root and Full Disk Access are required. `eslogger` is notify-only and its JSON is
 not a stable API; the parser reads only the fields it needs and tolerates
-missing ones. The `env` array on exec events is never read (it holds secrets).
-`write` events are not subscribed (one per `write()` call); writes come from
-`open` with `FWRITE` and `close` with `modified`.
+missing ones, and counts lines it can't parse so a format change is visible.
+The `env` array on exec events is never read (it holds secrets). `write` and
+`close` events are not subscribed (`write` fires per `write()` call); writes
+come from `open` with `FWRITE` and from `truncate`. Opens of directories are
+dropped; listings come from `readdir`.
 
 ### Agent detection
 An exec whose executable path or `argv[0]`/`argv[1]` basename matches an agent
