@@ -226,7 +226,19 @@ fn is_sensitive_env(name: &str) -> bool {
 fn redact_shell(command: &str) -> String {
     let mut out = Vec::new();
     let mut mask_next = false;
+    // Inside a quoted value being masked: mask every word until the quote
+    // closes (`--password "two words"`).
+    let mut masking_until: Option<char> = None;
     for word in command.split(' ') {
+        if let Some(q) = masking_until {
+            if word.contains(q) {
+                masking_until = None;
+                out.push(format!("{MASK}{q}"));
+            } else {
+                out.push(MASK.to_string());
+            }
+            continue;
+        }
         let core = word.trim_matches(|c| matches!(c, '\'' | '"'));
         let (open, close) = match word.find(core) {
             Some(i) if !core.is_empty() => (&word[..i], &word[i + core.len()..]),
@@ -238,6 +250,12 @@ fn redact_shell(command: &str) -> String {
         let redacted = if mask_next {
             // Keep a scheme name readable and mask what follows it.
             mask_next = AUTH_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(core));
+            // A quote opened here and not closed: the value goes on.
+            if let Some(q) = open.chars().last().filter(|q| !close.contains(*q)) {
+                if !mask_next {
+                    masking_until = Some(q);
+                }
+            }
             if mask_next {
                 core.to_string()
             } else {
@@ -555,5 +573,21 @@ mod tests {
         assert!(!out.contains("hunter2"), "{out}");
         let out = redact_command(&["sh", "-c", "MYSQL_PWD=hunter2 mysql"]).join(" ");
         assert!(!out.contains("hunter2"), "{out}");
+        let out =
+            redact_command(&["sh", "-c", "mysql --password \"two secret words\" db"]).join(" ");
+        assert!(!out.contains("secret") && !out.contains("words"), "{out}");
+        assert!(out.ends_with(" db"), "{out}");
+        // Odd input doesn't panic.
+        for odd in [
+            "",
+            " ",
+            "\"",
+            "'' \"",
+            "--token",
+            "--token \"",
+            "é ü 漢字 --key ü",
+        ] {
+            redact_command(&["sh", "-c", odd]);
+        }
     }
 }

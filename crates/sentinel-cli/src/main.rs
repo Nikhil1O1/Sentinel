@@ -216,8 +216,12 @@ fn watch(
     // A previous run that was killed may have left agents stopped.
     hub::thaw_from_file(&frozen_path);
     let default_hook = std::panic::take_hook();
+    // Only a panic on the main thread ends Sentinel; other threads' panics
+    // are handled where they happen, with the hub's state kept consistent.
     std::panic::set_hook(Box::new(move |info| {
-        hub::thaw_all_frozen();
+        if std::thread::current().name() == Some("main") {
+            hub::thaw_all_frozen();
+        }
         default_hook(info);
     }));
     let mut engine = Engine::new(config);
@@ -239,7 +243,7 @@ fn watch(
         .with_context(|| format!("opening {}", journal_path.display()))?;
     let freeze = !no_freeze && cfg!(any(unix, windows));
     let gated = blocks && sentinel_sensor::GATE_SUPPORTED;
-    let hub = Hub::with_journal(engine, journal, frozen_path, freeze, gated);
+    let hub = Hub::with_journal(engine, journal, frozen_path, freeze);
     hub.publish(&closed);
     // Only ask the OS to hold opens for us when a block rule needs it: every
     // open on the machine waits for the gate.
@@ -258,13 +262,18 @@ fn watch(
     let sensor_hub = Arc::clone(&hub);
     let sensor = std::thread::spawn(move || {
         sensor_hub.set_watching(true, None);
-        let result = source.run(&mut |e| sensor_hub.handle(&e), &mut |_| {
-            sensor_hub.count_unparsed()
-        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            source.run(&mut |e| sensor_hub.handle(&e), &mut |_| {
+                sensor_hub.count_unparsed()
+            })
+        }));
         let message = match &result {
-            Ok(_) => "event source ended".to_string(),
-            Err(e) => e.to_string(),
+            Ok(Ok(_)) => "event source ended".to_string(),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "the event source crashed".to_string(),
         };
+        // Nothing is watching any more, so nothing should stay frozen.
+        sensor_hub.release_all();
         eprintln!("sentinel: {message}");
         sensor_hub.set_watching(false, Some(message));
         sensor_hub.flush();

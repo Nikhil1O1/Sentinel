@@ -107,8 +107,9 @@ pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> anyhow
     Ok(())
 }
 
-/// Resolves on Ctrl-C, and on Unix also on SIGTERM and SIGHUP (terminal
-/// closed), so every way of stopping Sentinel thaws frozen sessions.
+/// Resolves on Ctrl-C, on Unix also on SIGTERM and SIGHUP (terminal closed),
+/// and on Windows on console close, Ctrl-Break and system shutdown, so the
+/// usual ways of stopping Sentinel thaw frozen sessions.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -121,7 +122,20 @@ pub async fn shutdown_signal() {
             _ = hup.recv() => {}
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+        let mut close = ctrl_close().expect("console close handler");
+        let mut brk = ctrl_break().expect("Ctrl-Break handler");
+        let mut shutdown = ctrl_shutdown().expect("shutdown handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = close.recv() => {}
+            _ = brk.recv() => {}
+            _ = shutdown.recv() => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = tokio::signal::ctrl_c().await;
 }
 

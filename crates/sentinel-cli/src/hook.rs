@@ -115,15 +115,27 @@ fn candidates(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<String> {
         let mut dir = cwd.to_string();
         let mut after_cd = false;
         for word in shell_words(&expand_vars(command, home)) {
-            if after_cd {
-                dir = resolve(&word, &dir, home);
-                out.push(dir.clone());
-                after_cd = false;
+            if word == SEPARATOR {
+                // A bare `cd` goes home.
+                if std::mem::take(&mut after_cd) {
+                    dir = home.to_string();
+                    out.push(dir.clone());
+                }
+            } else if after_cd {
+                // `cd -P dir`, `cd -- dir`: options come before the target.
+                if !word.starts_with('-') {
+                    dir = resolve(&word, &dir, home);
+                    out.push(dir.clone());
+                    after_cd = false;
+                }
             } else if word == "cd" || word == "pushd" {
                 after_cd = true;
             } else if !word.starts_with('-') {
                 out.push(resolve(&word, &dir, home));
             }
+        }
+        if after_cd {
+            out.push(home.to_string());
         }
     }
     out
@@ -137,6 +149,9 @@ fn is_absolute(path: &str) -> bool {
 fn expand_vars(s: &str, home: &str) -> String {
     s.replace("${HOME}", home).replace("$HOME", home)
 }
+
+/// Marks a command boundary in [`shell_words`]' output; can't occur as a word.
+const SEPARATOR: &str = "\0";
 
 /// Split a shell command into words, removing quotes. Not a full shell
 /// parser: it only needs to surface the paths a command mentions.
@@ -155,6 +170,10 @@ fn shell_words(command: &str) -> Vec<String> {
             (None, c) if c.is_whitespace() || ";|&<>()`=".contains(c) => {
                 if !word.is_empty() {
                     words.push(std::mem::take(&mut word));
+                }
+                // Command boundaries matter to `cd`; keep one marker.
+                if ";|&()`".contains(c) && words.last().is_none_or(|w| w != SEPARATOR) {
+                    words.push(SEPARATOR.to_string());
                 }
             }
             (None, c) => word.push(c),
@@ -299,6 +318,9 @@ mod tests {
             "cat \"/Users/me/.ssh/id rsa\"",
             "cd ~/.ssh && cat config",
             "cd /tmp; cd /Users/me/.ssh; ls",
+            "cd && cat .ssh/id_rsa",
+            "cd; cat .ssh/id_rsa",
+            "cd -P ../../.ssh && cat id_rsa",
         ] {
             let d = decide(&c, &input("Bash", json!({ "command": command })));
             assert_eq!(decision(d).as_deref(), Some("deny"), "{command}");

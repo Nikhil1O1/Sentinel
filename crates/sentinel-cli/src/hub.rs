@@ -74,16 +74,13 @@ pub struct Hub {
     tx: broadcast::Sender<LiveEvent>,
     status: Mutex<Status>,
     freeze_enabled: bool,
-    /// The OS refuses `block` hits before they happen (Linux gate), so they
-    /// don't also need a freeze.
-    blocks_refused: bool,
     /// Pids stopped per session.
     frozen: Mutex<HashMap<SessionId, BTreeSet<i32>>>,
 }
 
 impl Hub {
     pub fn new(engine: Engine, mode: &'static str, freeze: bool) -> Arc<Self> {
-        Self::build(engine, None, mode, freeze, false)
+        Self::build(engine, None, mode, freeze)
     }
 
     /// A hub that journals every event and records frozen pids in
@@ -93,15 +90,8 @@ impl Hub {
         journal: Journal,
         frozen_file: PathBuf,
         freeze: bool,
-        blocks_refused: bool,
     ) -> Arc<Self> {
-        Self::build(
-            engine,
-            Some((journal, frozen_file)),
-            "live",
-            freeze,
-            blocks_refused,
-        )
+        Self::build(engine, Some((journal, frozen_file)), "live", freeze)
     }
 
     fn build(
@@ -109,7 +99,6 @@ impl Hub {
         journal: Option<(Journal, PathBuf)>,
         mode: &'static str,
         freeze: bool,
-        blocks_refused: bool,
     ) -> Arc<Self> {
         let (tx, _) = broadcast::channel(4096);
         let writer = journal.map(|(journal, frozen_file)| {
@@ -131,7 +120,6 @@ impl Hub {
                 platform: std::env::consts::OS,
             }),
             freeze_enabled: freeze,
-            blocks_refused,
             frozen: Mutex::new(HashMap::new()),
         })
     }
@@ -193,12 +181,9 @@ impl Hub {
             }
         }
         if let Some(request) = out.freeze {
-            let refused = self.blocks_refused
-                && request
-                    .access
-                    .protected
-                    .as_ref()
-                    .is_some_and(|h| h.action == RuleAction::Block);
+            // An open the OS already refused needs no freeze; every other
+            // pause or block hit does.
+            let refused = request.access.refused;
             if !refused {
                 events.push(self.freeze(&mut engine, request));
             }
