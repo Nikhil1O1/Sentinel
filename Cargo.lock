@@ -822,6 +822,7 @@ dependencies = [
 name = "sentinel-sensor"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sentinel-model",
  "serde",
  "serde_json",

@@ -136,6 +136,29 @@ impl Hub {
         engine.paused(request, result)
     }
 
+    /// Decide an access before it happens (Linux): refuse it when a process
+    /// in a watched session opens a path under a `block` rule.
+    pub fn gate(&self, event: &SensorEvent) -> bool {
+        let SensorEvent::File {
+            pid, ppid, path, ..
+        } = event
+        else {
+            return true;
+        };
+        let engine = self.engine();
+        if engine
+            .session_of(*pid)
+            .or_else(|| engine.session_of(*ppid))
+            .is_none()
+        {
+            return true;
+        }
+        engine
+            .config()
+            .protected(path)
+            .is_none_or(|hit| hit.action != sentinel_model::RuleAction::Block)
+    }
+
     /// Thaw (or kill) a paused session. Returns false if it isn't paused.
     pub fn release(&self, id: &SessionId, kill: bool) -> Result<bool, String> {
         let mut engine = self.engine();

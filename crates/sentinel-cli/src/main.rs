@@ -222,12 +222,30 @@ fn watch(
     restore(&mut engine, &journal_path)?;
     let closed = engine.close_restored();
 
-    let mut source = sentinel_sensor::live_source()?;
+    let blocks = engine
+        .config()
+        .effective
+        .protect
+        .iter()
+        .any(|r| r.action == sentinel_model::RuleAction::Block);
+    if blocks && !sentinel_sensor::GATE_SUPPORTED {
+        eprintln!(
+            "sentinel: block rules can't stop accesses on this OS yet; they act as pause rules"
+        );
+    }
     let journal = Journal::open(&journal_path)
         .with_context(|| format!("opening {}", journal_path.display()))?;
     let freeze = !no_freeze && cfg!(unix);
     let hub = Hub::new(engine, Some(journal), "live", freeze);
     hub.publish(&closed);
+    // Only ask the OS to hold opens for us when a block rule needs it: every
+    // open on the machine waits for the gate.
+    let gate: Option<sentinel_sensor::Gate> =
+        (blocks && sentinel_sensor::GATE_SUPPORTED).then(|| {
+            let hub = Arc::clone(&hub);
+            Arc::new(move |e: &sentinel_sensor::SensorEvent| hub.gate(e)) as sentinel_sensor::Gate
+        });
+    let mut source = sentinel_sensor::live_source(gate)?;
 
     let running = sentinel_sensor::snapshot();
     let seeded = hub.engine().seed(&running);

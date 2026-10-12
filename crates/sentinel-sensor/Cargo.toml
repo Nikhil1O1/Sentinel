@@ -11,3 +11,6 @@ serde_json.workspace = true
 sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
 thiserror = "2.0.21"
 time = { version = "0.3.41", features = ["parsing"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

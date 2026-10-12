@@ -1,10 +1,13 @@
 //! OS event sources, normalized to [`SensorEvent`].
 //!
-//! macOS reads Apple's `eslogger` (Endpoint Security, notify-only). Linux
-//! (`fanotify`) and Windows (ETW) are not implemented yet. Recorded `eslogger`
-//! output can be replayed on any OS, which is how tests and demos run.
+//! macOS reads Apple's `eslogger` (Endpoint Security, notify-only). Linux uses
+//! `fanotify`, which can also refuse an open before it happens (see [`Gate`]).
+//! Windows (ETW) is not implemented yet. Recorded `eslogger` output can be
+//! replayed on any OS, which is how tests and demos run.
 
 pub mod eslogger;
+#[cfg(target_os = "linux")]
+mod fanotify;
 mod snapshot;
 
 use std::io::BufRead;
@@ -158,16 +161,30 @@ impl StopHandle {
     }
 }
 
-/// The platform's live event source. Needs root (and Full Disk Access on macOS).
-pub fn live_source() -> Result<Box<dyn EventSource>, SensorError> {
+/// Decides an access before it happens, where the OS allows that (Linux).
+/// Called with a [`SensorEvent::File`] on the sensor thread while the
+/// accessing process waits, so it must be fast and must not open files.
+/// Returning false refuses the access.
+pub type Gate = std::sync::Arc<dyn Fn(&SensorEvent) -> bool + Send + Sync>;
+
+/// Whether this platform's live source honours a [`Gate`].
+pub const GATE_SUPPORTED: bool = cfg!(target_os = "linux");
+
+/// The platform's live event source. Needs root (and Full Disk Access on
+/// macOS). `gate` is ignored where [`GATE_SUPPORTED`] is false.
+pub fn live_source(gate: Option<Gate>) -> Result<Box<dyn EventSource>, SensorError> {
     #[cfg(target_os = "macos")]
-    return Ok(Box::new(eslogger::live::EsloggerSource::new(
-        "/usr/bin/eslogger",
-    )));
+    {
+        let _ = gate;
+        return Ok(Box::new(eslogger::live::EsloggerSource::new(
+            "/usr/bin/eslogger",
+        )));
+    }
     #[cfg(target_os = "linux")]
-    return Err(SensorError::Unsupported("Live watching (fanotify)"));
-    #[cfg(target_os = "windows")]
-    return Err(SensorError::Unsupported("Live watching (ETW)"));
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    return Err(SensorError::Unsupported("Live watching"));
+    return Ok(Box::new(fanotify::FanotifySource::new(gate)));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = gate;
+        return Err(SensorError::Unsupported("Live watching"));
+    }
 }
