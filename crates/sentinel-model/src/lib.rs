@@ -1,4 +1,4 @@
-//! Types shared between the interceptor, the CLI and (later) the daemon and UI.
+//! Types shared between the sensor, the engine, the web API and the UI.
 
 mod redact;
 
@@ -10,7 +10,6 @@ pub use redact::{
 };
 
 pub type SessionId = Uuid;
-pub type RequestId = Uuid;
 
 /// Milliseconds since the Unix epoch; negative if the system clock is set
 /// before 1970, so a broken clock shows up instead of collapsing to zero.
@@ -21,288 +20,221 @@ pub fn now_ms() -> i64 {
     }
 }
 
-/// Everything the interceptor reports, serialized as one JSON object per line
-/// on the live event socket.
+/// What a process did to a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessKind {
+    /// Listed a directory's entries.
+    List,
+    /// Opened for reading. The OS reports opens, not individual reads.
+    Read,
+    /// Opened for writing, modified, or truncated.
+    Write,
+    Create,
+    Delete,
+    /// Renamed or moved; the access's `to_path` holds the destination.
+    Rename,
+    /// Ran it as a program.
+    Exec,
+}
+
+impl AccessKind {
+    pub const ALL: [AccessKind; 7] = [
+        AccessKind::List,
+        AccessKind::Read,
+        AccessKind::Write,
+        AccessKind::Create,
+        AccessKind::Delete,
+        AccessKind::Rename,
+        AccessKind::Exec,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccessKind::List => "list",
+            AccessKind::Read => "read",
+            AccessKind::Write => "write",
+            AccessKind::Create => "create",
+            AccessKind::Delete => "delete",
+            AccessKind::Rename => "rename",
+            AccessKind::Exec => "exec",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// True for kinds that change the filesystem.
+    pub fn is_mutation(self) -> bool {
+        matches!(
+            self,
+            AccessKind::Write | AccessKind::Create | AccessKind::Delete | AccessKind::Rename
+        )
+    }
+}
+
+/// What to do when a protected path is touched. Only `Alert` is enforced in
+/// phase 1; the others are accepted in config so rules don't need rewriting
+/// when pausing lands, and are reported as alerts until then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    #[default]
+    Alert,
+    Pause,
+    Block,
+}
+
+/// One AI tool run: the agent's root process and everything it launches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    /// Display name of the agent rule that matched, e.g. "Claude Code".
+    pub agent: String,
+    pub root_pid: i32,
+    pub executable: String,
+    pub command: Command,
+    pub cwd: Option<String>,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    /// The agent was already running when Sentinel started, so accesses
+    /// before that point are missing.
+    pub joined_late: bool,
+}
+
+/// A process that belongs to a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub session_id: SessionId,
+    pub pid: i32,
+    pub ppid: i32,
+    pub executable: String,
+    pub command: Command,
+    pub started_at: i64,
+    pub exited_at: Option<i64>,
+}
+
+/// A protected-path rule that an access matched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleHit {
+    pub rule: String,
+    pub action: RuleAction,
+}
+
+/// One file-system access by a session's process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Access {
+    pub session_id: SessionId,
+    pub ts: i64,
+    pub pid: i32,
+    /// Executable basename of the process, e.g. "rg" or "claude".
+    pub process: String,
+    pub kind: AccessKind,
+    pub path: String,
+    pub to_path: Option<String>,
+    pub is_dir: bool,
+    pub protected: Option<RuleHit>,
+}
+
+/// What the live stream carries, one JSON object per message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum Event {
-    SessionStart(SessionStart),
-    SessionEnd(SessionEnd),
-    Request(RequestEvent),
-    Response(ResponseEvent),
-    Tunnel(TunnelEvent),
-    ProxyError(ProxyError),
-    /// An event type this build doesn't know, from a newer producer. Readers
+pub enum LiveEvent {
+    SessionStarted(SessionInfo),
+    SessionEnded {
+        session_id: SessionId,
+        ts: i64,
+    },
+    Access(Access),
+    /// The sensor stopped or failed; the UI should show it's no longer watching.
+    SensorStatus {
+        running: bool,
+        message: Option<String>,
+    },
+    /// A message type this build doesn't know, from a newer producer. Readers
     /// should skip it rather than fail the stream.
     #[serde(other)]
     Unknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionStart {
-    pub session_id: SessionId,
-    pub ts: i64,
-    pub command: Command,
-    pub cwd: String,
-    pub pid: Option<u32>,
-    pub proxy_addr: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionEnd {
-    pub session_id: SessionId,
-    pub ts: i64,
-    pub exit_code: Option<i32>,
-}
-
-/// A captured message body.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Payload {
-    Empty,
-    /// Decoded UTF-8 text; `truncated` is set when the capture cap was hit, so
-    /// the text is a prefix of the full body.
-    Text {
-        text: String,
-        truncated: bool,
-    },
-    /// Not valid UTF-8 (images, protobuf, …). The size is on the event.
-    Binary,
-    /// The body was deliberately not captured.
-    NotCaptured,
-}
-
-impl Payload {
-    /// Capture up to `cap` bytes of an already content-decoded body. A UTF-8
-    /// sequence split by the cap is dropped rather than turning the whole
-    /// capture into `Binary`.
-    pub fn capture(bytes: &[u8], cap: usize) -> Self {
-        if bytes.is_empty() {
-            return Self::Empty;
-        }
-        let truncated = bytes.len() > cap;
-        let kept = &bytes[..bytes.len().min(cap)];
-        match std::str::from_utf8(kept) {
-            Ok(text) => Self::Text {
-                text: text.to_string(),
-                truncated,
-            },
-            // `error_len() == None` means the bytes ended mid-sequence, which
-            // only the cap can cause in otherwise valid text.
-            Err(e) if truncated && e.error_len().is_none() && e.valid_up_to() > 0 => Self::Text {
-                text: String::from_utf8_lossy(&kept[..e.valid_up_to()]).into_owned(),
-                truncated,
-            },
-            Err(_) => Self::Binary,
-        }
-    }
-
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            Self::Text { text, .. } => Some(text),
-            _ => None,
-        }
-    }
-}
-
-/// A decrypted outgoing request. Its body only ever goes over the live socket;
-/// it is never written to disk by default.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RequestEvent {
-    pub id: RequestId,
-    pub session_id: SessionId,
-    pub ts: i64,
-    pub host: String,
-    pub port: u16,
-    pub method: String,
-    pub path: Target,
-    pub headers: Headers,
-    /// Bytes as they went on the wire (before any content-decoding).
-    pub bytes_out: u64,
-    /// SHA-256 (hex) of the wire bytes, so the record can be checked against
-    /// what the upstream received.
-    pub body_sha256: String,
-    pub content_encoding: Option<String>,
-    pub body: Payload,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResponseEvent {
-    pub request_id: RequestId,
-    pub session_id: SessionId,
-    pub ts: i64,
-    pub status: u16,
-    pub headers: Headers,
-    pub bytes_in: u64,
-    pub duration_ms: u64,
-    pub body: Payload,
-    /// The client hung up before the body finished.
-    pub aborted: bool,
-}
-
-/// A connection to a host outside the inspection allowlist. Only metadata is
-/// known.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TunnelEvent {
-    pub session_id: SessionId,
-    pub ts: i64,
-    pub host: String,
-    pub port: u16,
-    pub bytes_out: u64,
-    pub bytes_in: u64,
-    pub duration_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyError {
-    pub session_id: SessionId,
-    pub ts: i64,
-    pub host: Option<String>,
-    pub message: String,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn round_trip(event: Event, expected_type: &str) {
-        let line = serde_json::to_string(&event).unwrap();
-        assert!(!line.contains('\n'), "events must fit on one line");
-        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(value["type"], expected_type);
-        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), event);
+    fn session() -> SessionInfo {
+        SessionInfo {
+            id: Uuid::now_v7(),
+            agent: "Claude Code".into(),
+            root_pid: 100,
+            executable: "/Users/me/.local/share/claude/versions/2.1.296".into(),
+            command: Command::redacted(&["claude", "--api-key", "sk-ant-api03-abcdefghijklmnop"]),
+            cwd: Some("/Users/me/code/app".into()),
+            started_at: 1,
+            ended_at: None,
+            joined_late: false,
+        }
     }
 
     #[test]
-    fn every_event_round_trips() {
-        let session_id = Uuid::now_v7();
-        let request_id = Uuid::now_v7();
-        round_trip(
-            Event::SessionStart(SessionStart {
-                session_id,
-                ts: 1,
-                command: Command::redacted(&[
-                    "claude",
-                    "--api-key",
-                    "sk-ant-api03-abcdefghijklmnop",
-                ]),
-                cwd: "/tmp".into(),
-                pid: Some(42),
-                proxy_addr: "127.0.0.1:9000".into(),
-            }),
-            "session_start",
-        );
-        round_trip(
-            Event::SessionEnd(SessionEnd {
-                session_id,
+    fn live_events_round_trip() {
+        let s = session();
+        let events = [
+            LiveEvent::SessionStarted(s.clone()),
+            LiveEvent::SessionEnded {
+                session_id: s.id,
                 ts: 2,
-                exit_code: Some(0),
-            }),
-            "session_end",
-        );
-        round_trip(
-            Event::Request(RequestEvent {
-                id: request_id,
-                session_id,
+            },
+            LiveEvent::Access(Access {
+                session_id: s.id,
                 ts: 3,
-                host: "api.anthropic.com".into(),
-                port: 443,
-                method: "POST".into(),
-                path: Target::redacted("/v1/messages?beta=true"),
-                headers: Headers::redacted([("x-api-key", "sk-ant-api03-abcdefghijklmnop")]),
-                bytes_out: 12,
-                body_sha256: "00".repeat(32),
-                content_encoding: None,
-                body: Payload::capture(br#"{"model":"x"}"#, 1024),
+                pid: 101,
+                process: "cat".into(),
+                kind: AccessKind::Read,
+                path: "/Users/me/code/app/.env".into(),
+                to_path: None,
+                is_dir: false,
+                protected: Some(RuleHit {
+                    rule: "Environment files".into(),
+                    action: RuleAction::Alert,
+                }),
             }),
-            "request",
-        );
-        round_trip(
-            Event::Response(ResponseEvent {
-                request_id,
-                session_id,
-                ts: 4,
-                status: 200,
-                headers: Headers::redacted([("set-cookie", "sid=SECRETVALUEABCDEFGHIJ; Path=/")]),
-                bytes_in: 3,
-                duration_ms: 5,
-                body: Payload::Binary,
-                aborted: false,
-            }),
-            "response",
-        );
-        round_trip(
-            Event::Tunnel(TunnelEvent {
-                session_id,
-                ts: 6,
-                host: "example.com".into(),
-                port: 443,
-                bytes_out: 1,
-                bytes_in: 2,
-                duration_ms: 3,
-            }),
-            "tunnel",
-        );
-        round_trip(
-            Event::ProxyError(ProxyError {
-                session_id,
-                ts: 7,
-                host: None,
-                message: "boom".into(),
-            }),
-            "proxy_error",
-        );
+            LiveEvent::SensorStatus {
+                running: false,
+                message: Some("eslogger exited".into()),
+            },
+        ];
+        for event in events {
+            let line = serde_json::to_string(&event).unwrap();
+            assert!(!line.contains('\n'));
+            assert_eq!(serde_json::from_str::<LiveEvent>(&line).unwrap(), event);
+        }
     }
 
     #[test]
-    fn redaction_survives_serialization() {
-        let line = serde_json::to_string(&Event::SessionStart(SessionStart {
-            session_id: Uuid::now_v7(),
-            ts: 1,
-            command: Command::redacted(&["tool", "--token=ghp_abcdefghijklmnopqrstuvwxyz"]),
-            cwd: "/".into(),
-            pid: None,
-            proxy_addr: String::new(),
-        }))
-        .unwrap();
+    fn session_command_is_redacted() {
+        let line = serde_json::to_string(&session()).unwrap();
         assert!(!line.contains("abcdefghijklmnop"), "{line}");
-        assert!(line.contains("--token=ghp_****"), "{line}");
     }
 
     #[test]
-    fn unknown_event_types_are_skippable() {
-        let line = r#"{"type":"from_the_future","anything":[1,2,3]}"#;
-        assert_eq!(serde_json::from_str::<Event>(line).unwrap(), Event::Unknown);
+    fn unknown_live_events_are_skippable() {
+        let line = r#"{"type":"from_the_future","x":1}"#;
+        assert_eq!(
+            serde_json::from_str::<LiveEvent>(line).unwrap(),
+            LiveEvent::Unknown
+        );
     }
 
     #[test]
-    fn payload_capture() {
-        assert_eq!(Payload::capture(b"", 10), Payload::Empty);
-        assert_eq!(
-            Payload::capture(b"hello", 10),
-            Payload::Text {
-                text: "hello".into(),
-                truncated: false
-            }
-        );
-        assert_eq!(
-            Payload::capture(b"hello world", 5),
-            Payload::Text {
-                text: "hello".into(),
-                truncated: true
-            }
-        );
-        // "é" is two bytes; a cap of 2 splits the second one.
-        assert_eq!(
-            Payload::capture("aéb".as_bytes(), 2),
-            Payload::Text {
-                text: "a".into(),
-                truncated: true
-            }
-        );
-        assert_eq!(Payload::capture(&[0xff, 0xfe, 0x00], 10), Payload::Binary);
-        // An incomplete sequence at the very end, with no cap involved, is not text.
-        assert_eq!(Payload::capture(&[b'a', 0xc3], 10), Payload::Binary);
+    fn access_kind_names_round_trip() {
+        for kind in AccessKind::ALL {
+            assert_eq!(AccessKind::parse(kind.as_str()), Some(kind));
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{}\"", kind.as_str())
+            );
+        }
     }
 
     #[test]
