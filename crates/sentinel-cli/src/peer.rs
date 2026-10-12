@@ -109,8 +109,7 @@ mod imp {
     use std::net::SocketAddr;
 
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-        TCP_TABLE_OWNER_PID_CONNECTIONS,
+        GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
     };
     use windows_sys::Win32::Networking::WinSock::AF_INET;
 
@@ -149,10 +148,7 @@ mod imp {
         // dwNumEntries rows.
         let rows = unsafe {
             let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-            std::slice::from_raw_parts(
-                table.table.as_ptr() as *const MIB_TCPROW_OWNER_PID,
-                table.dwNumEntries as usize,
-            )
+            std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize)
         };
         let me = std::process::id();
         // Ports are in network byte order in the low 16 bits.

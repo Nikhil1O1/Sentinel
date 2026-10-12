@@ -135,6 +135,10 @@ pub struct Access {
     pub to_path: Option<String>,
     pub is_dir: bool,
     pub protected: Option<RuleHit>,
+    /// The OS refused the access before it happened, so nothing was read
+    /// or changed (Linux block rules).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// What the live stream carries, one JSON object per message.
@@ -216,6 +220,7 @@ mod tests {
                     rule: "Environment files".into(),
                     action: RuleAction::Alert,
                 }),
+                refused: false,
             }),
             LiveEvent::SensorStatus {
                 running: false,

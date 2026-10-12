@@ -103,6 +103,7 @@ function Node({ node, depth, home, forceOpen, isRoot }: { node: TreeNode; depth:
             {node.own.protected}
           </span>
         )}
+        {node.own?.refused && <span className="shrink-0 rounded-md bg-zinc-900 px-1.5 py-px font-sans text-[10px] font-semibold text-white dark:bg-white dark:text-zinc-900">refused</span>}
         {isFolder && node.files > 0 && <span className="shrink-0 font-sans text-[11px] text-zinc-400">{node.files} files</span>}
         <span className="ml-auto flex shrink-0 gap-1 pl-3 font-sans">
           {KINDS.filter((k) => (isFolder && node.children.length > 0 ? node.counts[k] : node.own?.counts[k])).map((k) => (

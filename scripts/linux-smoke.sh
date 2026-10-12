@@ -41,8 +41,10 @@ fake-agent -c 'ls /srv/proj >/dev/null; cat /srv/proj/a.txt; cat /root/secret/ke
 AGENT=$!
 sleep 2
 echo "== outside agent (must not be blocked)"; cat /root/secret/key
-TOKEN=$(grep -o 'token=[0-9a-f]*' /tmp/watch.log | cut -d= -f2)
-H="Cookie: sentinel_token=$TOKEN"
+# Exchange the single-use login link for the session cookie.
+LINK=$(grep -o 'http://127.0.0.1:7878/auth?token=[0-9a-f]*' /tmp/watch.log | head -1)
+SECRET=$(curl -s -i "$LINK" | sed -n 's/.*sentinel_token=\([0-9a-f]*\).*/\1/p')
+H="Cookie: sentinel_token=$SECRET"
 echo "== sessions"; curl -s -H "$H" http://127.0.0.1:7878/api/sessions | python3 -c "import json,sys; [print(s['agent'], s['paths'], s['totals'], 'alerts', s['alerts'], 'paused', bool(s['paused'])) for s in json.load(sys.stdin)]"
 SID=$(curl -s -H "$H" http://127.0.0.1:7878/api/sessions | python3 -c "import json,sys; print(json.load(sys.stdin)[0]['id'])")
 curl -s -H "$H" http://127.0.0.1:7878/api/sessions/$SID | python3 -c "
@@ -51,7 +53,8 @@ for p in d['paths']: print('  ', p['path'], p['counts'], p['protected'] or '')
 print('procs', [(p['pid'], p['command']) for p in d['processes']])"
 echo "== agent state:"; grep State /proc/$AGENT/status 2>/dev/null; for c in $(pgrep -P $AGENT); do grep State /proc/$c/status; done
 echo "== resuming until the agent finishes"
-while kill -0 $AGENT 2>/dev/null; do
+for _ in $(seq 1 30); do
+  kill -0 $AGENT 2>/dev/null || break
   curl -s -o /dev/null -w "resume: %{http_code}\n" -X POST -H "$H" http://127.0.0.1:7878/api/sessions/$SID/resume
   sleep 1
 done

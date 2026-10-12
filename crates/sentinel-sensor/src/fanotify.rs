@@ -4,7 +4,11 @@
 //!   and closes after writing as writes.
 //! - Execs are taken as permission events (`FAN_OPEN_EXEC_PERM`), so the new
 //!   program waits while its parent pid is read from `/proc`. That keeps
-//!   process-tree tracking reliable for short-lived commands.
+//!   process-tree tracking reliable for short-lived commands. The new
+//!   command line is read on the program's first file event, once `/proc`
+//!   shows it.
+//! - `block` rules match the path being opened; a hard link or rename to an
+//!   unprotected name isn't seen (see the creates/deletes gap below).
 //! - With a [`Gate`], file opens are permission events too (`FAN_OPEN_PERM`):
 //!   the gate can refuse an open before it happens.
 //! - Creates, deletes and renames need fanotify's directory-entry events
@@ -53,15 +57,34 @@ impl FanotifySource {
 struct Proc {
     ppid: i32,
     exe: String,
-    /// Exec'd since its command line was last read.
-    args_stale: bool,
+    /// An exec is under way: the image and command line it started from.
+    /// Cleared once `/proc` shows the new program, whose command line is then
+    /// reported.
+    exec_from: Option<(String, Vec<String>)>,
+    /// Events seen since the exec, to stop re-reading `/proc` for a program
+    /// that exec'd itself with the same arguments.
+    exec_checks: u8,
 }
+
+impl Proc {
+    fn read(pid: i32) -> Self {
+        Self {
+            ppid: read_ppid(pid).unwrap_or(0),
+            exe: read_exe(pid),
+            exec_from: None,
+            exec_checks: 0,
+        }
+    }
+}
+
+/// Re-reads of `/proc` after an exec before giving up on seeing a change.
+const MAX_EXEC_CHECKS: u8 = 32;
 
 impl EventSource for FanotifySource {
     fn run(
         &mut self,
         sink: &mut dyn FnMut(SensorEvent),
-        _on_unparsed: &mut dyn FnMut(&str),
+        on_unparsed: &mut dyn FnMut(&str),
     ) -> Result<SourceStats, SensorError> {
         let fd = init()?;
         let perm = perm_events_supported(&fd);
@@ -86,11 +109,15 @@ impl EventSource for FanotifySource {
 
         let me = std::process::id() as i32;
         let mut stats = SourceStats::default();
-        let mut procs: HashMap<i32, Proc> = HashMap::new();
+        // Every running process, so ones that exit without touching a file
+        // still get an Exit.
+        let mut procs: HashMap<i32, Proc> =
+            running_pids().map(|pid| (pid, Proc::read(pid))).collect();
         let mut last_sweep = Instant::now();
         let mut buf = vec![0u8; 64 * 1024];
-        // Overlay filesystems can report one access twice in a row.
-        let mut last: Option<(i32, u64, String, i64)> = None;
+        // Overlay filesystems can report one access twice in a row; the
+        // repeat gets the same answer as the first.
+        let mut last: Option<(i32, u64, String, i64, bool)> = None;
 
         while !self.stopped.load(Ordering::SeqCst) {
             if last_sweep.elapsed() >= SWEEP_EVERY {
@@ -139,6 +166,10 @@ impl EventSource for FanotifySource {
                 }
                 offset += meta.event_len as usize;
                 if meta.fd == libc::FAN_NOFD {
+                    if meta.mask & libc::FAN_Q_OVERFLOW != 0 {
+                        stats.unparsed += 1;
+                        on_unparsed("fanotify queue overflowed; some accesses were not seen");
+                    }
                     continue;
                 }
                 // SAFETY: the kernel handed us this fd; we own it now.
@@ -155,80 +186,68 @@ impl EventSource for FanotifySource {
                 let path = fd_path(&event_fd);
                 let is_dir = is_dir(&event_fd);
                 let ts = now_ms();
-                let key = (pid, meta.mask, path.clone(), ts);
-                let duplicate = last.as_ref().is_some_and(|(p, m, l, t)| {
-                    *p == pid && *m == meta.mask && *l == path && ts - t <= DUPLICATE_WINDOW_MS
-                });
-                if duplicate {
-                    if is_perm {
-                        // Same answer as the first copy got.
-                        let allow = meta.mask & libc::FAN_OPEN_PERM == 0
-                            || self.gate.as_ref().is_none_or(|g| {
-                                g(&SensorEvent::File {
-                                    ts,
-                                    pid,
-                                    ppid: procs.get(&pid).map_or(0, |p| p.ppid),
-                                    executable: String::new(),
-                                    kind: AccessKind::Read,
-                                    path: path.clone(),
-                                    to_path: None,
-                                    is_dir,
-                                })
-                            });
-                        respond(&fd, &event_fd, allow);
+                if let Some((p, m, l, t, allow)) = &last {
+                    if *p == pid && *m == meta.mask && *l == path && ts - t <= DUPLICATE_WINDOW_MS {
+                        if is_perm {
+                            respond(&fd, &event_fd, *allow);
+                        }
+                        continue;
                     }
-                    continue;
                 }
-                last = Some(key);
 
                 if meta.mask & (libc::FAN_OPEN_EXEC_PERM | libc::FAN_OPEN_EXEC) != 0 {
-                    // The exec hasn't completed: /proc still shows the old
-                    // image, but the parent is already right.
-                    let ppid = read_ppid(pid).unwrap_or(0);
+                    // The kernel also reports the ELF interpreter it loads
+                    // for the new program; that isn't the program.
+                    let loader = is_loader(&path);
+                    let proc = procs.entry(pid).or_insert_with(|| Proc::read(pid));
+                    if !loader {
+                        // /proc still shows the old image and arguments.
+                        proc.ppid = read_ppid(pid).unwrap_or(proc.ppid);
+                        proc.exec_from = Some((read_exe(pid), read_cmdline(pid)));
+                        proc.exec_checks = 0;
+                        proc.exe = path.clone();
+                    }
+                    let ppid = proc.ppid;
                     if is_perm {
                         respond(&fd, &event_fd, true);
                     }
-                    procs.insert(
-                        pid,
-                        Proc {
-                            ppid,
-                            exe: path.clone(),
-                            args_stale: true,
-                        },
-                    );
-                    stats.events += 1;
-                    sink(SensorEvent::Exec {
-                        ts,
-                        pid,
-                        ppid,
-                        executable: path,
-                        args: Vec::new(),
-                        cwd: read_cwd(pid),
-                    });
-                    continue;
-                }
-
-                let proc = procs.entry(pid).or_insert_with(|| Proc {
-                    ppid: read_ppid(pid).unwrap_or(0),
-                    exe: std::fs::read_link(format!("/proc/{pid}/exe"))
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    args_stale: true,
-                });
-                let (ppid, executable) = (proc.ppid, proc.exe.clone());
-                // First event since the exec finished: report the new
-                // command line, which agent detection may need (`node codex`).
-                if std::mem::take(&mut proc.args_stale) {
-                    let args = read_cmdline(pid);
-                    if !args.is_empty() {
+                    last = Some((pid, meta.mask, path.clone(), ts, true));
+                    if !loader {
+                        stats.events += 1;
                         sink(SensorEvent::Exec {
                             ts,
                             pid,
                             ppid,
-                            executable: executable.clone(),
+                            executable: path,
+                            args: Vec::new(),
+                            cwd: read_cwd(pid),
+                        });
+                    }
+                    continue;
+                }
+
+                let proc = procs.entry(pid).or_insert_with(|| Proc::read(pid));
+                // Once /proc shows the new program, report its command line,
+                // which agent detection may need (`node …/codex.js`).
+                if let Some((old_exe, old_args)) = &proc.exec_from {
+                    let (exe, args) = (read_exe(pid), read_cmdline(pid));
+                    proc.exec_checks += 1;
+                    if !args.is_empty() && (exe != *old_exe || args != *old_args) {
+                        proc.exec_from = None;
+                        if !exe.is_empty() {
+                            proc.exe = exe;
+                        }
+                        stats.events += 1;
+                        sink(SensorEvent::Exec {
+                            ts,
+                            pid,
+                            ppid: proc.ppid,
+                            executable: proc.exe.clone(),
                             args,
                             cwd: read_cwd(pid),
                         });
+                    } else if proc.exec_checks >= MAX_EXEC_CHECKS {
+                        proc.exec_from = None;
                     }
                 }
                 let kind = if meta.mask & libc::FAN_CLOSE_WRITE != 0 {
@@ -238,20 +257,30 @@ impl EventSource for FanotifySource {
                 } else {
                     AccessKind::Read
                 };
-                let event = SensorEvent::File {
+                let mut event = SensorEvent::File {
                     ts,
                     pid,
-                    ppid,
-                    executable,
+                    ppid: proc.ppid,
+                    executable: proc.exe.clone(),
                     kind,
-                    path,
+                    path: path.clone(),
                     to_path: None,
                     is_dir,
+                    refused: false,
                 };
+                let mut allow = true;
                 if meta.mask & libc::FAN_OPEN_PERM != 0 {
-                    let allow = self.gate.as_ref().is_none_or(|g| g(&event));
+                    allow = self.gate.as_ref().is_none_or(|g| g(&event));
+                    if let SensorEvent::File { refused, .. } = &mut event {
+                        *refused = !allow;
+                    }
+                }
+                // Answer before handing the event on, so the waiting process
+                // doesn't also wait for the engine.
+                if is_perm {
                     respond(&fd, &event_fd, allow);
                 }
+                last = Some((pid, meta.mask, path, ts, allow));
                 stats.events += 1;
                 sink(event);
             }
@@ -313,7 +342,10 @@ fn mark_filesystems(fd: &OwnedFd, mask: u64) -> Result<usize, SensorError> {
     let mut seen = std::collections::HashSet::new();
     let mut marked = 0;
     for (device, mount_point, fs_type) in info.lines().filter_map(parse_mountinfo) {
-        if !FS_TYPES.contains(&fs_type.as_str()) || !seen.insert(device) {
+        let watched = FS_TYPES.contains(&fs_type.as_str())
+            || fs_type.starts_with("fuse.")
+            || fs_type == "ecryptfs";
+        if !watched || !seen.insert(device) {
             continue;
         }
         let Ok(path) = CString::new(mount_point.clone()) else {
@@ -429,6 +461,29 @@ fn parse_ppid(stat: &str) -> Option<i32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
+fn read_exe(pid: i32) -> String {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The dynamic loader (`ld-linux-x86-64.so.2`, `ld-musl-aarch64.so.1`, …).
+fn is_loader(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with("ld-linux")
+        || name.starts_with("ld-musl")
+        || name.starts_with("ld.so")
+        || name.starts_with("ld64.so")
+}
+
+fn running_pids() -> impl Iterator<Item = i32> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|s| s.parse().ok()))
+}
+
 fn read_cwd(pid: i32) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/cwd"))
         .ok()
@@ -472,6 +527,16 @@ mod tests {
             Some(("98:0".into(), "/mnt/my disk".into(), "ext4".into()))
         );
         assert_eq!(parse_mountinfo("garbage"), None);
+    }
+
+    #[test]
+    fn loader_paths() {
+        assert!(is_loader(
+            "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+        ));
+        assert!(is_loader("/lib/ld-musl-x86_64.so.1"));
+        assert!(!is_loader("/usr/bin/ld"));
+        assert!(!is_loader("/usr/bin/node"));
     }
 
     #[test]

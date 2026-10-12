@@ -33,6 +33,8 @@ export interface Access {
   to_path: string | null;
   is_dir: boolean;
   protected: RuleHit | null;
+  /** The OS refused it before it happened (Linux block rules). */
+  refused?: boolean;
 }
 
 export interface SessionSummary extends SessionInfo {
@@ -61,6 +63,7 @@ export interface PathEntry {
   last_ts: number;
   is_dir: boolean;
   protected: string | null;
+  refused?: boolean;
   processes: string[];
 }
 

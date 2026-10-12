@@ -50,6 +50,8 @@ pub enum SensorEvent {
         path: String,
         to_path: Option<String>,
         is_dir: bool,
+        /// The OS refused the access before it happened (Linux block rules).
+        refused: bool,
     },
 }
 

@@ -187,7 +187,7 @@ fn redact_url(url: &str) -> String {
 /// Redact a free-standing value: a URL, a `Name: value` header, or a
 /// `NAME=value` env assignment.
 fn redact_value(value: &str) -> String {
-    if value.starts_with("http://") || value.starts_with("https://") {
+    if has_url_scheme(value) {
         return redact_url(value);
     }
     if let Some((name, rest)) = value.split_once(':') {
@@ -196,11 +196,77 @@ fn redact_value(value: &str) -> String {
         }
     }
     if let Some((name, rest)) = value.split_once('=') {
-        if is_env_name(name) && is_sensitive_name(name) {
+        if is_env_name(name) && is_sensitive_env(name) {
             return format!("{name}={}", mask(rest));
         }
     }
     value.to_string()
+}
+
+/// `scheme://…` for any scheme (`postgres://user:pw@host`, `redis://…`).
+fn has_url_scheme(value: &str) -> bool {
+    value.split_once("://").is_some_and(|(scheme, _)| {
+        !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    })
+}
+
+/// Env vars that hold credentials, including ones named without a
+/// sensitive segment (`PGPASSWORD`, `MYSQL_PWD`).
+fn is_sensitive_env(name: &str) -> bool {
+    is_sensitive_name(name)
+        || name.eq_ignore_ascii_case("PGPASSWORD")
+        || name.to_ascii_uppercase().ends_with("_PWD")
+}
+
+/// Redact a whole shell command passed as one argument (`bash -c "…"`), word
+/// by word: flags, `Authorization: Bearer …` headers, env assignments, URLs.
+fn redact_shell(command: &str) -> String {
+    let mut out = Vec::new();
+    let mut mask_next = false;
+    for word in command.split(' ') {
+        let core = word.trim_matches(|c| matches!(c, '\'' | '"'));
+        let (open, close) = match word.find(core) {
+            Some(i) if !core.is_empty() => (&word[..i], &word[i + core.len()..]),
+            _ => {
+                out.push(word.to_string());
+                continue;
+            }
+        };
+        let redacted = if mask_next {
+            // Keep a scheme name readable and mask what follows it.
+            mask_next = AUTH_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(core));
+            if mask_next {
+                core.to_string()
+            } else {
+                mask(core)
+            }
+        } else if let Some(name) = core.strip_suffix(':') {
+            mask_next = is_header_name(name) && is_sensitive_name(name);
+            core.to_string()
+        } else if core.starts_with('-') {
+            let (flag, value) = match core.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (core, None),
+            };
+            let sensitive = is_sensitive_name(flag.trim_start_matches('-'));
+            match (sensitive, value) {
+                (true, Some(value)) => format!("{flag}={}", mask(value)),
+                (true, None) => {
+                    mask_next = true;
+                    core.to_string()
+                }
+                (false, Some(value)) => format!("{flag}={}", redact_value(value)),
+                (false, None) => core.to_string(),
+            }
+        } else {
+            redact_value(core)
+        };
+        out.push(format!("{open}{redacted}{close}"));
+    }
+    out.join(" ")
 }
 
 fn is_header_name(name: &str) -> bool {
@@ -243,6 +309,8 @@ pub fn redact_command<S: AsRef<str>>(args: &[S]) -> Vec<String> {
                 (false, Some(value)) => format!("{flag}={}", redact_value(value)),
                 (false, None) => arg.to_string(),
             });
+        } else if arg.contains(' ') {
+            out.push(redact_shell(arg));
         } else {
             out.push(redact_value(arg));
         }
@@ -464,5 +532,28 @@ mod tests {
         ]);
         assert_eq!(headers.get("X-API-KEY"), Some("sk-a****"));
         assert_eq!(headers.get("accept"), Some("*/*"));
+    }
+
+    #[test]
+    fn shell_strings_are_redacted_word_by_word() {
+        let args = [
+            "bash",
+            "-c",
+            "cd app && OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz npm test && curl -H 'Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123' https://x.test",
+        ];
+        let out = redact_command(&args).join(" ");
+        assert!(!out.contains("abcdefghijklmnopqrstuvwxyz"), "{out}");
+        assert!(out.contains("cd app && OPENAI_API_KEY=sk-p****"), "{out}");
+        assert!(out.contains("'Authorization: Bearer ghp_****'"), "{out}");
+
+        let out = redact_command(&[
+            "sh",
+            "-c",
+            "PGPASSWORD=hunter2 psql postgres://me:hunter2@db/x",
+        ])
+        .join(" ");
+        assert!(!out.contains("hunter2"), "{out}");
+        let out = redact_command(&["sh", "-c", "MYSQL_PWD=hunter2 mysql"]).join(" ");
+        assert!(!out.contains("hunter2"), "{out}");
     }
 }

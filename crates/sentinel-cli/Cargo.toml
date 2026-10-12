@@ -22,6 +22,7 @@ sentinel-model.workspace = true
 sentinel-sensor = { path = "../sentinel-sensor" }
 serde.workspace = true
 serde_json.workspace = true
+sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 uuid.workspace = true

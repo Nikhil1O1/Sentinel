@@ -965,6 +965,7 @@ dependencies = [
  "sentinel-sensor",
  "serde",
  "serde_json",
+ "sysinfo",
  "tokio",
  "tokio-stream",
  "toml",

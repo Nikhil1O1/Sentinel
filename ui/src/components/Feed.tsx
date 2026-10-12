@@ -19,14 +19,14 @@ export function Feed({ items, home, showSession }: { items: Access[]; home: stri
             <div className="min-w-0 flex-1">
               <div className="flex items-baseline gap-1.5">
                 <span className="font-medium">{a.process}</span>
-                <span className="text-zinc-500">{m.verb}</span>
+                <span className="text-zinc-500">{a.refused ? "was refused opening" : m.verb}</span>
                 <span className="truncate font-mono text-[12px]">{basename(a.path)}</span>
                 {a.to_path && <span className="truncate font-mono text-[12px] text-zinc-500">→ {basename(a.to_path)}</span>}
               </div>
               <div className="truncate font-mono text-[11px] text-zinc-400">{dir}</div>
               {a.protected && (
                 <div className="mt-1 inline-flex items-center gap-1 rounded bg-rose-600 px-1.5 py-px text-[10px] font-semibold text-white">
-                  <ShieldAlert className="size-3" /> {a.protected.rule} · {a.protected.action}
+                  <ShieldAlert className="size-3" /> {a.protected.rule} · {a.refused ? "refused before access" : a.protected.action}
                 </div>
               )}
               {showSession && <div className="mt-0.5 text-[11px] text-zinc-400">{showSession(a.session_id)}</div>}

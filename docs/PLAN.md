@@ -65,19 +65,24 @@ keychains, browser profiles, OS credential stores) plus
 ### Pausing
 On a `pause` (or, where refusing isn't possible, `block`) hit the engine asks
 for a freeze; the hub stops every live process in the session (SIGSTOP on Unix,
-thread suspension on Windows). Resume / Stop come from the web UI; requests
-coming from a process inside a watched session are refused. Paused sessions are
-thawed when Sentinel exits.
+thread suspension on Windows). Children reported after the freeze are stopped
+too. Resume / Stop come from the web UI; requests from a process inside a
+watched session, or from a process Sentinel can't identify, are refused. Stop
+only kills processes whose start time still matches (no reused pids). Paused
+sessions are thawed when Sentinel exits (Ctrl-C, SIGTERM, SIGHUP, panic).
 
 ### Storage
-Every live event is appended to `journal.jsonl` (owner-only, rotated at 256 MB)
-and replayed through the engine on start. Data dir: `/Library/Application
+Every live event is appended to `journal.jsonl` (owner-only on Unix, rotated
+at 256 MB, three rotated files kept) by a writer thread and replayed through
+the engine on start. Pids Sentinel has stopped are recorded in `frozen.json`
+and thawed on the next start if Sentinel was killed. Data dir: `/Library/Application
 Support/Sentinel` (macOS, root), `/var/lib/sentinel` (Linux, root),
 `%ProgramData%\Sentinel` (Windows), else `~/.sentinel`.
 
 ### Web server
-Binds `127.0.0.1` only. A random token is printed at startup as a one-time link
-that sets an `HttpOnly`, `SameSite=Strict` cookie; every API call needs it.
+Binds `127.0.0.1` only. A single-use login link is printed at startup (press
+Enter for another); it is exchanged for a separate random secret in an
+`HttpOnly`, `SameSite=Strict` cookie that every API call needs.
 Requests whose `Host` isn't loopback are refused (DNS rebinding), POSTs with a
 foreign `Origin` are refused.
 
@@ -91,5 +96,14 @@ Code stops before the access on any OS, without root.
 - Agents launched before Sentinel are detected but their earlier accesses are lost.
 - On macOS and Windows the OS reports an access after it happened, so a freeze
   stops what comes next, not the access that triggered it.
-- Linux notify-only mode can miss the parent of very short-lived commands.
-- Windows source is untested on a real machine.
+- Linux `block` rules match the path being opened: a hard link or rename to an
+  unprotected name isn't refused (creates/renames aren't reported yet).
+- Linux notify-only mode (kernels without permission events) can miss the
+  parent or command line of very short-lived commands.
+- The login cookie is scoped to `127.0.0.1`, so other servers on loopback see
+  it too; it can't resume a session from inside a watched one, but it can read
+  the API.
+- The Windows source compiles and lints but hasn't run on a real machine; its
+  journal relies on `%ProgramData%` permissions rather than owner-only mode.
+- A session whose start has rotated out of every kept journal file (about
+  1 GB of history) is not restored.

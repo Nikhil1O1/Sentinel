@@ -88,6 +88,10 @@ mod imp {
     }
 
     pub fn signal(pid: i32, signal: Signal) -> Result<(), String> {
+        signal_twice(pid, signal)
+    }
+
+    fn signal_once(pid: i32, signal: Signal) -> Result<(), String> {
         if signal == Signal::Kill {
             // SAFETY: plain Win32 calls; handles are closed by `Handle`.
             unsafe {
@@ -137,6 +141,16 @@ mod imp {
                 Err(format!("no threads of {pid} could be reached"))
             }
         }
+    }
+
+    /// Suspend twice: a thread started between the snapshot and the first
+    /// pass is caught by the second. Resuming undoes both.
+    pub fn signal_twice(pid: i32, signal: Signal) -> Result<(), String> {
+        signal_once(pid, signal)?;
+        if matches!(signal, Signal::Stop | Signal::Continue) {
+            let _ = signal_once(pid, signal);
+        }
+        Ok(())
     }
 }
 

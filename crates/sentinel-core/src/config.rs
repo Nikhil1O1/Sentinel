@@ -436,8 +436,15 @@ fn glob_set(rule: &str, patterns: &[impl AsRef<str>], home: &str) -> Result<Glob
     })
 }
 
+/// Windows and macOS file systems are case-insensitive by default, so
+/// `~/.SSH/ID_RSA` must not slip past a rule for `~/.ssh/**`.
+const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
+
 fn compile_glob(pattern: &str) -> Result<Glob, globset::Error> {
-    GlobBuilder::new(pattern).literal_separator(true).build()
+    GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .case_insensitive(CASE_INSENSITIVE)
+        .build()
 }
 
 fn expand(pattern: &str, home: &str) -> Vec<String> {
@@ -536,6 +543,9 @@ mod tests {
             .protected("C:/Users/me/AppData/Roaming/Microsoft/Credentials/ABC")
             .is_some());
         assert!(c.ignored("C:/Windows/System32/kernel32.dll"));
+        if CASE_INSENSITIVE {
+            assert!(c.protected("C:/USERS/ME/.SSH/ID_RSA").is_some());
+        }
     }
 
     #[test]

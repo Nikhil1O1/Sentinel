@@ -181,6 +181,7 @@ pub fn parse_line(line: &str) -> Result<Vec<SensorEvent>, ParseError> {
         path,
         to_path,
         is_dir,
+        refused: false,
     };
 
     let event = msg.event;
@@ -291,9 +292,19 @@ pub(crate) mod live {
             let stderr = child.stderr.take().expect("stderr is piped");
             *self.child.lock().unwrap() = Some(child);
 
+            // Keep draining past the cap: closing the pipe would kill
+            // eslogger with SIGPIPE on its next warning.
             let stderr_reader = std::thread::spawn(move || {
+                let mut stderr = stderr;
                 let mut kept = Vec::new();
-                let _ = stderr.take(STDERR_CAP as u64).read_to_end(&mut kept);
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let room = STDERR_CAP.saturating_sub(kept.len());
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                }
                 String::from_utf8_lossy(&kept).trim().to_string()
             });
 
@@ -374,6 +385,7 @@ mod tests {
                 path: "/p/.env".into(),
                 to_path: None,
                 is_dir: false,
+                refused: false,
             }]
         );
     }

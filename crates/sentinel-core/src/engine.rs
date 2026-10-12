@@ -21,11 +21,16 @@ use crate::config::Config;
 const RECENT_CAP: usize = 2_000;
 /// Distinct paths kept per session; later new paths are counted, not stored.
 const PATHS_CAP: usize = 50_000;
+/// Protected hits kept per session; later ones are counted, not stored.
+const ALERTS_CAP: usize = 5_000;
+/// Ended sessions kept in memory; older ones are dropped (the journal keeps
+/// them until it rotates).
+const ENDED_SESSIONS_CAP: usize = 500;
 /// Process names remembered per path.
 const PATH_PROCESSES_CAP: usize = 8;
-/// A repeat of the session's previous access within this window only bumps
-/// the counters. Tools that re-open the same file in a loop would otherwise
-/// flood the feed.
+/// A repeat of the session's previous access within this window counts as
+/// the same access. Tools that re-open the same file in a loop would
+/// otherwise flood the feed.
 const REPEAT_WINDOW_MS: i64 = 2_000;
 
 /// Per-path totals for one session.
@@ -37,6 +42,9 @@ pub struct PathStats {
     pub is_dir: bool,
     /// Name of the protected rule covering the path, if any.
     pub protected: Option<String>,
+    /// At least one access was refused by the OS before it happened.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
     pub processes: BTreeSet<String>,
 }
 
@@ -51,6 +59,8 @@ pub struct Session {
     pub dropped_paths: u64,
     pub recent: VecDeque<Access>,
     pub alerts: Vec<Access>,
+    /// Protected hits not stored because of [`ALERTS_CAP`].
+    pub dropped_alerts: u64,
     /// The access that froze the session, while it is frozen.
     pub paused: Option<Access>,
     last: Option<(i32, AccessKind, String, i64)>,
@@ -66,6 +76,7 @@ impl Session {
             dropped_paths: 0,
             recent: VecDeque::new(),
             alerts: Vec::new(),
+            dropped_alerts: 0,
             paused: None,
             last: None,
         }
@@ -75,6 +86,13 @@ impl Session {
         let mut pids: Vec<_> = self.live.keys().copied().collect();
         pids.sort_unstable();
         pids
+    }
+
+    /// Live processes with what was recorded about them.
+    pub fn live_processes(&self) -> Vec<&ProcessInfo> {
+        let mut procs: Vec<_> = self.live.values().map(|&i| &self.processes[i]).collect();
+        procs.sort_by_key(|p| p.pid);
+        procs
     }
 
     pub fn summary(&self) -> SessionSummary {
@@ -88,7 +106,7 @@ impl Session {
             info: self.info.clone(),
             paths: self.paths.len() as u64 + self.dropped_paths,
             totals,
-            alerts: self.alerts.len() as u64,
+            alerts: self.alerts.len() as u64 + self.dropped_alerts,
             processes: self.processes.len() as u64,
             live_processes: self.live.len() as u64,
             paused: self.paused.clone(),
@@ -164,10 +182,9 @@ impl Engine {
     }
 
     /// Pick up processes that were running before Sentinel started.
-    /// `processes` must list parents before children.
     pub fn seed(&mut self, processes: &[RunningProcess]) -> Vec<LiveEvent> {
         let mut out = Vec::new();
-        for p in processes {
+        for p in parents_first(processes) {
             if p.pid == self.own_pid || self.pids.contains_key(&p.pid) {
                 continue;
             }
@@ -210,11 +227,7 @@ impl Engine {
                 // old process's exit was missed and the pid was reused.
                 if let Some(stale) = self.pids.get(child).copied() {
                     if self.session_of(*parent) != Some(stale) {
-                        out.events.push(LiveEvent::ProcessExited {
-                            session_id: stale,
-                            pid: *child,
-                            ts: *ts,
-                        });
+                        out.events.extend(self.exit_events(stale, *child, *ts));
                     }
                 }
                 if let Some(session_id) = self.session_of(*parent) {
@@ -272,18 +285,7 @@ impl Engine {
             }
             SensorEvent::Exit { ts, pid } => {
                 if let Some(session_id) = self.session_of(*pid) {
-                    out.events.push(LiveEvent::ProcessExited {
-                        session_id,
-                        pid: *pid,
-                        ts: *ts,
-                    });
-                    let session = &self.sessions[&session_id];
-                    if session.live.len() == 1 && session.live.contains_key(pid) {
-                        out.events.push(LiveEvent::SessionEnded {
-                            session_id,
-                            ts: *ts,
-                        });
-                    }
+                    out.events.extend(self.exit_events(session_id, *pid, *ts));
                 }
             }
             SensorEvent::File {
@@ -295,6 +297,7 @@ impl Engine {
                 path,
                 to_path,
                 is_dir,
+                refused,
             } => {
                 if *pid == self.own_pid {
                     return out;
@@ -332,10 +335,12 @@ impl Engine {
                     to_path.as_deref(),
                     *is_dir,
                 ) {
+                    let access = Access {
+                        refused: *refused,
+                        ..access
+                    };
                     out.freeze = self.freeze_request(&access);
                     out.events.push(LiveEvent::Access(access));
-                } else {
-                    self.bump_repeat(session_id, *ts, *pid, *kind, path);
                 }
                 for event in &out.events[applied..] {
                     self.apply(event);
@@ -374,6 +379,7 @@ impl Engine {
             LiveEvent::SessionStarted(info) => {
                 if !self.sessions.contains_key(&info.id) {
                     self.order.push(info.id);
+                    self.evict_ended();
                 }
                 self.sessions
                     .entry(info.id)
@@ -419,7 +425,7 @@ impl Engine {
             }
             LiveEvent::Access(a) => {
                 if let Some(s) = self.sessions.get_mut(&a.session_id) {
-                    record(s, a);
+                    record(s, a, &self.config);
                 }
             }
             LiveEvent::SessionPaused {
@@ -439,10 +445,19 @@ impl Engine {
     }
 
     /// After restoring a journal, sessions still marked as running weren't
-    /// seen to end; close them at their last known activity.
+    /// seen to end; close them at their last known activity. A session that
+    /// was paused is marked resumed: its processes were thawed when the
+    /// previous run exited (or are thawed from `frozen.json` at startup).
     pub fn close_restored(&mut self) -> Vec<LiveEvent> {
         let mut out = Vec::new();
         for s in self.sessions.values() {
+            if s.paused.is_some() {
+                out.push(LiveEvent::SessionResumed {
+                    session_id: s.info.id,
+                    ts: s.recent.back().map(|a| a.ts).unwrap_or(s.info.started_at),
+                    how: "Sentinel restarted".into(),
+                });
+            }
             if s.info.ended_at.is_none() {
                 let last = s.recent.back().map(|a| a.ts).unwrap_or(s.info.started_at);
                 out.push(LiveEvent::SessionEnded {
@@ -455,6 +470,47 @@ impl Engine {
             self.apply(event);
         }
         out
+    }
+
+    /// `ProcessExited` for `pid`, plus `SessionEnded` if it was the last.
+    fn exit_events(&self, session_id: SessionId, pid: i32, ts: i64) -> Vec<LiveEvent> {
+        let mut out = vec![LiveEvent::ProcessExited {
+            session_id,
+            pid,
+            ts,
+        }];
+        if let Some(s) = self.sessions.get(&session_id) {
+            if s.live.len() == 1 && s.live.contains_key(&pid) {
+                out.push(LiveEvent::SessionEnded { session_id, ts });
+            }
+        }
+        out
+    }
+
+    /// Drop the oldest ended sessions beyond [`ENDED_SESSIONS_CAP`].
+    fn evict_ended(&mut self) {
+        let ended = self
+            .order
+            .iter()
+            .filter(|id| {
+                self.sessions
+                    .get(id)
+                    .is_some_and(|s| s.info.ended_at.is_some())
+            })
+            .count();
+        if ended <= ENDED_SESSIONS_CAP {
+            return;
+        }
+        let mut excess = ended - ENDED_SESSIONS_CAP;
+        let sessions = &mut self.sessions;
+        self.order.retain(|id| {
+            let drop = excess > 0 && sessions.get(id).is_some_and(|s| s.info.ended_at.is_some());
+            if drop {
+                excess -= 1;
+                sessions.remove(id);
+            }
+            !drop
+        });
     }
 
     fn process(&self, session_id: SessionId, pid: i32) -> Option<&ProcessInfo> {
@@ -544,31 +600,8 @@ impl Engine {
             to_path: to_path.map(String::from),
             is_dir,
             protected,
+            refused: false,
         })
-    }
-
-    fn bump_repeat(
-        &mut self,
-        session_id: SessionId,
-        ts: i64,
-        pid: i32,
-        kind: AccessKind,
-        path: &str,
-    ) {
-        let Some(s) = self.sessions.get_mut(&session_id) else {
-            return;
-        };
-        let is_repeat = s
-            .last
-            .as_ref()
-            .is_some_and(|(p, k, last_path, _)| *p == pid && *k == kind && last_path == path);
-        if !is_repeat {
-            return;
-        }
-        if let Some(stats) = s.paths.get_mut(path) {
-            *stats.counts.entry(kind).or_default() += 1;
-            stats.last_ts = stats.last_ts.max(ts);
-        }
     }
 
     fn freeze_request(&self, access: &Access) -> Option<FreezeRequest> {
@@ -595,45 +628,99 @@ impl Engine {
     }
 }
 
-fn record(s: &mut Session, a: &Access) {
+fn record(s: &mut Session, a: &Access, config: &Config) {
     s.last = Some((a.pid, a.kind, a.path.clone(), a.ts));
-    let new_path = !s.paths.contains_key(&a.path);
-    if new_path && s.paths.len() >= PATHS_CAP && a.protected.is_none() {
-        s.dropped_paths += 1;
-    } else {
-        let stats = s.paths.entry(a.path.clone()).or_insert_with(|| PathStats {
-            first_ts: a.ts,
-            last_ts: a.ts,
-            ..Default::default()
-        });
+    // The hit may come from either end of a rename; mark each path with its
+    // own rule.
+    let (from_rule, to_rule) = match &a.to_path {
+        Some(to) => (
+            config.protected(&a.path).map(|h| h.rule),
+            config.protected(to).map(|h| h.rule),
+        ),
+        None => (a.protected.as_ref().map(|h| h.rule.clone()), None),
+    };
+    if let Some(stats) = path_entry(s, &a.path, a.ts, from_rule.is_some()) {
         *stats.counts.entry(a.kind).or_default() += 1;
         stats.first_ts = stats.first_ts.min(a.ts);
         stats.last_ts = stats.last_ts.max(a.ts);
         stats.is_dir |= a.is_dir;
+        stats.refused |= a.refused;
         if stats.protected.is_none() {
-            stats.protected = a.protected.as_ref().map(|h| h.rule.clone());
+            stats.protected = from_rule;
         }
         if stats.processes.len() < PATH_PROCESSES_CAP {
             stats.processes.insert(a.process.clone());
         }
     }
     if let Some(to) = &a.to_path {
-        let stats = s.paths.entry(to.clone()).or_insert_with(|| PathStats {
-            first_ts: a.ts,
-            last_ts: a.ts,
-            ..Default::default()
-        });
-        *stats.counts.entry(AccessKind::Create).or_default() += 1;
-        stats.last_ts = stats.last_ts.max(a.ts);
-        stats.is_dir |= a.is_dir;
+        if let Some(stats) = path_entry(s, to, a.ts, to_rule.is_some()) {
+            *stats.counts.entry(AccessKind::Create).or_default() += 1;
+            stats.last_ts = stats.last_ts.max(a.ts);
+            stats.is_dir |= a.is_dir;
+            if stats.protected.is_none() {
+                stats.protected = to_rule;
+            }
+        }
     }
     if s.recent.len() == RECENT_CAP {
         s.recent.pop_front();
     }
     s.recent.push_back(a.clone());
     if a.protected.is_some() {
-        s.alerts.push(a.clone());
+        if s.alerts.len() < ALERTS_CAP {
+            s.alerts.push(a.clone());
+        } else {
+            s.dropped_alerts += 1;
+        }
     }
+}
+
+/// The stats entry for `path`, created if there's room. Protected paths are
+/// always kept: they're what the user most needs to see.
+fn path_entry<'a>(
+    s: &'a mut Session,
+    path: &str,
+    ts: i64,
+    protected: bool,
+) -> Option<&'a mut PathStats> {
+    if !s.paths.contains_key(path) && s.paths.len() >= PATHS_CAP && !protected {
+        s.dropped_paths += 1;
+        return None;
+    }
+    Some(
+        s.paths
+            .entry(path.to_string())
+            .or_insert_with(|| PathStats {
+                first_ts: ts,
+                last_ts: ts,
+                ..Default::default()
+            }),
+    )
+}
+
+/// Order processes so each parent comes before its children, whatever
+/// order the OS listed them in (Windows pids aren't monotonic).
+fn parents_first(processes: &[RunningProcess]) -> Vec<&RunningProcess> {
+    let by_pid: HashMap<i32, &RunningProcess> = processes.iter().map(|p| (p.pid, p)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(processes.len());
+    for p in processes {
+        // Walk up to the oldest unseen ancestor, then emit downwards.
+        let mut chain = Vec::new();
+        let mut cur = Some(p);
+        while let Some(c) = cur {
+            if !seen.insert(c.pid) {
+                break;
+            }
+            chain.push(c);
+            cur = by_pid
+                .get(&c.ppid)
+                .copied()
+                .filter(|parent| parent.pid != c.pid);
+        }
+        out.extend(chain.into_iter().rev());
+    }
+    out
 }
 
 fn process_info(
@@ -712,6 +799,7 @@ mod tests {
             path: path.into(),
             to_path: None,
             is_dir: kind == AccessKind::List,
+            refused: false,
         }
     }
 
@@ -842,7 +930,7 @@ mod tests {
         let s = e.session(&id).unwrap();
         assert_eq!(
             s.paths["/Users/me/code/app/a.ts"].counts[&AccessKind::Read],
-            3
+            2
         );
         assert_eq!(s.recent.len(), 2);
     }
@@ -954,5 +1042,85 @@ mod tests {
         let closed = restored.close_restored();
         assert_eq!(closed.len(), 1);
         assert_eq!(restored.session(&id).unwrap().info.ended_at, Some(1_400));
+    }
+
+    #[test]
+    fn stale_pid_on_the_last_process_ends_the_session() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        // Exit of 100 missed; pid 100 is reused by an unrelated fork.
+        e.handle(&SensorEvent::Fork {
+            ts: 5_000,
+            parent: 7,
+            child: 100,
+        });
+        assert_eq!(e.session(&id).unwrap().info.ended_at, Some(5_000));
+    }
+
+    #[test]
+    fn rename_into_a_protected_path_marks_the_destination() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        e.handle(&SensorEvent::File {
+            ts: 1_200,
+            pid: 100,
+            ppid: 50,
+            executable: CLAUDE.into(),
+            kind: AccessKind::Rename,
+            path: "/Users/me/tmp/x".into(),
+            to_path: Some("/Users/me/clients/acme/x".into()),
+            is_dir: false,
+            refused: false,
+        });
+        let s = e.session(&id).unwrap();
+        assert_eq!(s.paths["/Users/me/tmp/x"].protected, None);
+        assert_eq!(
+            s.paths["/Users/me/clients/acme/x"].protected.as_deref(),
+            Some("Client work")
+        );
+        assert_eq!(s.alerts.len(), 1);
+    }
+
+    #[test]
+    fn refused_accesses_are_marked() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        e.handle(&SensorEvent::File {
+            ts: 1_200,
+            pid: 100,
+            ppid: 50,
+            executable: CLAUDE.into(),
+            kind: AccessKind::Read,
+            path: "/Users/me/.ssh/id_rsa".into(),
+            to_path: None,
+            is_dir: false,
+            refused: true,
+        });
+        let s = e.session(&id).unwrap();
+        assert!(s.alerts[0].refused);
+        assert!(s.paths["/Users/me/.ssh/id_rsa"].refused);
+    }
+
+    #[test]
+    fn seed_handles_children_listed_before_parents() {
+        let mut e = engine();
+        let child = RunningProcess {
+            pid: 5,
+            ppid: 900,
+            executable: "/bin/zsh".into(),
+            args: vec!["zsh".into()],
+            cwd: None,
+            started_at: 20,
+        };
+        let agent = RunningProcess {
+            pid: 900,
+            ppid: 1,
+            executable: CLAUDE.into(),
+            args: vec!["claude".into()],
+            cwd: None,
+            started_at: 10,
+        };
+        e.seed(&[child, agent]);
+        assert_eq!(e.sessions().next().unwrap().live_pids(), vec![5, 900]);
     }
 }

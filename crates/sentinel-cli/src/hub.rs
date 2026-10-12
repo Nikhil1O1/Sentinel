@@ -315,7 +315,14 @@ impl Hub {
         if session.paused.is_none() {
             return Ok(false);
         }
-        let live = session.live_pids();
+        // Kill only processes still the ones recorded: a pid that exited
+        // unnoticed may now belong to something else.
+        let live: Vec<i32> = session
+            .live_processes()
+            .into_iter()
+            .filter(|p| same_process(p.pid, p.started_at))
+            .map(|p| p.pid)
+            .collect();
         let frozen: Vec<i32> = self
             .frozen
             .lock()
@@ -362,6 +369,23 @@ impl Hub {
         thaw_all_frozen();
         self.save_frozen();
     }
+}
+
+/// Whether `pid` is still the process that was recorded as starting at
+/// `started_at` (ms): a reused pid belongs to a process that started later.
+fn same_process(pid: i32, started_at: i64) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(pid as u32);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    system
+        .process(pid)
+        // Start times have one-second resolution.
+        .is_some_and(|p| (p.start_time() as i64) * 1000 <= started_at + 1000)
 }
 
 fn write_loop(mut journal: Journal, frozen_file: PathBuf, rx: mpsc::Receiver<Write>) {
@@ -463,6 +487,7 @@ mod tests {
             path: "/clients/x".into(),
             to_path: None,
             is_dir: false,
+            refused: false,
         });
         let id = h.engine().sessions().next().unwrap().info.id;
         assert!(h.engine().session(&id).unwrap().paused.is_some());
@@ -508,6 +533,7 @@ mod tests {
             path: "/keys/k".into(),
             to_path: None,
             is_dir: false,
+            refused: false,
         };
         assert!(!h.gate(&open(500)));
         assert!(h.gate(&open(600)), "not an agent process");

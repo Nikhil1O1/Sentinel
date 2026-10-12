@@ -7,8 +7,11 @@ use std::path::{Path, PathBuf};
 
 use sentinel_model::LiveEvent;
 
-/// Rotate to `<name>.1` once the journal passes this size.
+/// Rotate once the journal passes this size.
 const ROTATE_BYTES: u64 = 256 * 1024 * 1024;
+/// Rotated files kept (`<name>.1` is the newest). A session whose start has
+/// rotated out of all of them is no longer restored.
+const KEEP_ROTATED: u32 = 3;
 
 pub struct Journal {
     path: PathBuf,
@@ -22,8 +25,14 @@ impl Journal {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let file = open_append(path)?;
-        let written = file.metadata()?.len();
+        let mut file = open_append(path)?;
+        let mut written = file.metadata()?.len();
+        // A crash mid-write leaves a torn last line; end it so the next
+        // event starts on a line of its own.
+        if written > 0 && !ends_with_newline(path)? {
+            file.write_all(b"\n")?;
+            written += 1;
+        }
         Ok(Self {
             path: path.to_path_buf(),
             out: BufWriter::new(file),
@@ -51,13 +60,29 @@ impl Journal {
 
     fn rotate(&mut self) -> std::io::Result<()> {
         self.out.flush()?;
-        let mut old = self.path.clone().into_os_string();
-        old.push(".1");
-        std::fs::rename(&self.path, &old)?;
+        for n in (1..KEEP_ROTATED).rev() {
+            let _ = std::fs::rename(rotated(&self.path, n), rotated(&self.path, n + 1));
+        }
+        std::fs::rename(&self.path, rotated(&self.path, 1))?;
         self.out = BufWriter::new(open_append(&self.path)?);
         self.written = 0;
         Ok(())
     }
+}
+
+fn rotated(path: &Path, n: u32) -> PathBuf {
+    let mut p = path.to_path_buf().into_os_string();
+    p.push(format!(".{n}"));
+    PathBuf::from(p)
+}
+
+fn ends_with_newline(path: &Path) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    f.read_exact(&mut last)?;
+    Ok(last[0] == b'\n')
 }
 
 fn open_append(path: &Path) -> std::io::Result<File> {
@@ -71,14 +96,16 @@ fn open_append(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Read every event in `path` (the rotated file first, if present). A missing
-/// file reads as empty; a torn last line, from a crash mid-write, is skipped.
-pub fn load(path: &Path) -> std::io::Result<(Vec<LiveEvent>, u64)> {
-    let mut events = Vec::new();
+/// Call `apply` for every event in `path`, oldest rotated file first,
+/// without holding them all in memory. A missing file reads as empty; torn
+/// or unknown lines are skipped and counted.
+pub fn load(path: &Path, mut apply: impl FnMut(LiveEvent)) -> std::io::Result<u64> {
     let mut skipped = 0;
-    let mut rotated = path.to_path_buf().into_os_string();
-    rotated.push(".1");
-    for p in [PathBuf::from(rotated), path.to_path_buf()] {
+    let files = (1..=KEEP_ROTATED)
+        .rev()
+        .map(|n| rotated(path, n))
+        .chain(std::iter::once(path.to_path_buf()));
+    for p in files {
         let file = match File::open(&p) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -91,11 +118,11 @@ pub fn load(path: &Path) -> std::io::Result<(Vec<LiveEvent>, u64)> {
             }
             match serde_json::from_slice::<LiveEvent>(&line) {
                 Ok(LiveEvent::Unknown) | Err(_) => skipped += 1,
-                Ok(event) => events.push(event),
+                Ok(event) => apply(event),
             }
         }
     }
-    Ok((events, skipped))
+    Ok(skipped)
 }
 
 #[cfg(test)]
@@ -125,9 +152,21 @@ mod tests {
             .unwrap()
             .write_all(b"{\"type\":\"session_en")
             .unwrap();
-        let (events, skipped) = load(&path).unwrap();
-        assert_eq!(events, vec![ev]);
+        let mut events = vec![];
+        let skipped = load(&path, |e| events.push(e)).unwrap();
+        assert_eq!(events, vec![ev.clone()]);
         assert_eq!(skipped, 1);
-        assert!(load(&dir.path().join("missing")).unwrap().0.is_empty());
+
+        // Reopening after the torn line keeps the next event intact.
+        let mut j = Journal::open(&path).unwrap();
+        j.append(&ev).unwrap();
+        j.flush().unwrap();
+        let mut events = vec![];
+        let skipped = load(&path, |e| events.push(e)).unwrap();
+        assert_eq!((events.len(), skipped), (2, 1));
+
+        let mut none = 0;
+        load(&dir.path().join("missing"), |_| none += 1).unwrap();
+        assert_eq!(none, 0);
     }
 }

@@ -45,6 +45,9 @@ mod event_id {
     pub const CREATE_NEW_FILE: u16 = 30;
 }
 
+const EVENT_QUEUE: usize = 65_536;
+const OPENS_CAP: usize = 100_000;
+
 /// `FILE_DIRECTORY_FILE` in NtCreateFile's CreateOptions.
 const FILE_DIRECTORY_FILE: u32 = 0x1;
 
@@ -86,13 +89,18 @@ impl EventSource for EtwSource {
     fn run(
         &mut self,
         sink: &mut dyn FnMut(SensorEvent),
-        _on_unparsed: &mut dyn FnMut(&str),
+        on_unparsed: &mut dyn FnMut(&str),
     ) -> Result<SourceStats, SensorError> {
         let state = Arc::new(Mutex::new(State {
             drives: drive_map(),
             ..Default::default()
         }));
-        let (tx, rx) = mpsc::channel::<SensorEvent>();
+        // Bounded so a stalled consumer drops events instead of growing
+        // without limit; drops are counted.
+        let (tx, rx) = mpsc::sync_channel::<SensorEvent>(EVENT_QUEUE);
+        let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let process_dropped = Arc::clone(&dropped);
+        let file_dropped = Arc::clone(&dropped);
 
         let process_state = Arc::clone(&state);
         let process_tx = tx.clone();
@@ -105,7 +113,9 @@ impl EventSource for EtwSource {
                 let parser = Parser::create(record, &schema);
                 let mut st = process_state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(event) = on_process(&mut st, record, &parser) {
-                    let _ = process_tx.send(event);
+                    if process_tx.try_send(event).is_err() {
+                        process_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             })
             .build();
@@ -121,7 +131,9 @@ impl EventSource for EtwSource {
                 let parser = Parser::create(record, &schema);
                 let mut st = file_state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(event) = on_file(&mut st, record, &parser) {
-                    let _ = file_tx.send(event);
+                    if file_tx.try_send(event).is_err() {
+                        file_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             })
             .build();
@@ -139,13 +151,23 @@ impl EventSource for EtwSource {
         let mut stats = SourceStats::default();
         while !self.stopped.load(Ordering::SeqCst) {
             match rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(event) => {
+                Ok(mut event) => {
                     stats.lines += 1;
                     stats.events += 1;
+                    // Looked up here rather than in the ETW callback, which
+                    // must return quickly or the kernel drops events.
+                    if let SensorEvent::Exec { pid, args, cwd, .. } = &mut event {
+                        (*args, *cwd) = command_line(*pid);
+                    }
                     sink(event);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            let lost = dropped.swap(0, Ordering::Relaxed);
+            if lost > 0 {
+                stats.unparsed += lost;
+                on_unparsed(&format!("{lost} ETW events dropped: Sentinel fell behind"));
             }
         }
         let _ = trace.stop();
@@ -167,14 +189,14 @@ fn on_process(st: &mut State, record: &EventRecord, parser: &Parser) -> Option<S
             let image: String = parser.try_parse("ImageName").unwrap_or_default();
             let executable = to_dos_path(&st.drives, &image);
             st.procs.insert(pid, (ppid, executable.clone()));
-            let (args, cwd) = command_line(pid);
+            // The command line is filled in by the consumer thread.
             Some(SensorEvent::Exec {
                 ts,
                 pid,
                 ppid,
                 executable,
-                args,
-                cwd,
+                args: Vec::new(),
+                cwd: None,
             })
         }
         event_id::PROCESS_STOP => {
@@ -199,6 +221,11 @@ fn on_file(st: &mut State, record: &EventRecord, parser: &Parser) -> Option<Sens
             let options = parser.try_parse::<u32>("CreateOptions").unwrap_or(0);
             let path = to_dos_path(&st.drives, &name);
             let is_dir = options & FILE_DIRECTORY_FILE != 0;
+            // Creates are reported before they complete and failed ones never
+            // get a Close, so the table is bounded by starting over.
+            if st.opens.len() >= OPENS_CAP {
+                st.opens.clear();
+            }
             if let Some(fo) = file_object {
                 st.opens.insert(
                     fo,
@@ -279,6 +306,7 @@ fn on_file(st: &mut State, record: &EventRecord, parser: &Parser) -> Option<Sens
         path,
         to_path,
         is_dir,
+        refused: false,
     })
 }
 

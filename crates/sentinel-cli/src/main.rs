@@ -191,9 +191,8 @@ fn load_config(args: &ConfigArgs, home: &str) -> anyhow::Result<Config> {
 }
 
 fn restore(engine: &mut Engine, path: &Path) -> anyhow::Result<()> {
-    let (events, skipped) =
-        journal::load(path).with_context(|| format!("reading {}", path.display()))?;
-    events.iter().for_each(|e| engine.apply(e));
+    let skipped = journal::load(path, |e| engine.apply(&e))
+        .with_context(|| format!("reading {}", path.display()))?;
     if skipped > 0 {
         eprintln!("sentinel: skipped {skipped} unreadable journal lines");
     }

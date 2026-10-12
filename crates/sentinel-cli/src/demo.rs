@@ -61,6 +61,7 @@ impl Script {
             path: path.into(),
             to_path: None,
             is_dir: kind == AccessKind::List,
+            refused: false,
         });
     }
 
@@ -75,6 +76,7 @@ impl Script {
             path: from.into(),
             to_path: Some(to.into()),
             is_dir: false,
+            refused: false,
         });
     }
 
