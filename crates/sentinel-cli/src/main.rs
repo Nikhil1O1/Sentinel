@@ -102,8 +102,21 @@ enum HookCmd {
         #[command(flatten)]
         config: ConfigArgs,
     },
-    /// Print the Claude Code settings that install the hook.
-    PrintConfig,
+    /// Gemini CLI BeforeTool hook: reads the tool call on stdin.
+    GeminiCli {
+        #[command(flatten)]
+        config: ConfigArgs,
+    },
+    /// Cursor beforeReadFile / beforeShellExecution hook.
+    Cursor {
+        #[command(flatten)]
+        config: ConfigArgs,
+    },
+    /// Print the settings that install a hook.
+    PrintConfig {
+        #[arg(value_enum, default_value = "claude-code")]
+        agent: hook::Agent,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -163,16 +176,19 @@ fn main() -> anyhow::Result<()> {
             }
             run_server(hub, serve)
         }
-        Cmd::Hook { which } => match which {
-            HookCmd::ClaudeCode { config } => {
-                let home = paths::user_home();
-                hook::run(load_config(&config, &home))
-            }
-            HookCmd::PrintConfig => {
-                println!("{}", hook::SETTINGS_SNIPPET);
-                Ok(())
-            }
-        },
+        Cmd::Hook { which } => {
+            let (agent, config) = match which {
+                HookCmd::ClaudeCode { config } => (hook::Agent::ClaudeCode, config),
+                HookCmd::GeminiCli { config } => (hook::Agent::GeminiCli, config),
+                HookCmd::Cursor { config } => (hook::Agent::Cursor, config),
+                HookCmd::PrintConfig { agent } => {
+                    println!("{}", hook::settings_snippet(agent));
+                    return Ok(());
+                }
+            };
+            let home = paths::user_home();
+            hook::run(agent, load_config(&config, &home))
+        }
         Cmd::Rules { config } => {
             let home = paths::user_home();
             let config = load_config(&config, &home)?;

@@ -1,8 +1,11 @@
-//! Claude Code `PreToolUse` hook. Claude Code runs it before every tool call
-//! and waits for the answer, so this is the one place a protected path can be
-//! stopped *before* it is touched, on any OS and without root. It checks the
-//! paths a tool call names against the protected rules: `pause` rules make
-//! Claude Code ask you, `block` rules deny the call.
+//! Pre-tool hooks for AI agents that have them: Claude Code (`PreToolUse`),
+//! Gemini CLI (`BeforeTool`) and Cursor (`beforeReadFile`,
+//! `beforeShellExecution`). The agent runs the hook before each tool call and
+//! waits for the answer, so this is where a protected path can be stopped
+//! *before* it is touched, on any OS and without root. The hook checks the
+//! paths a call names against the protected rules: `pause` rules ask you
+//! where the agent supports asking (and deny where it doesn't), `block`
+//! rules deny.
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -12,7 +15,14 @@ use sentinel_model::{RuleAction, RuleHit};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Agent {
+    ClaudeCode,
+    GeminiCli,
+    Cursor,
+}
+
+#[derive(Deserialize, Default)]
 struct HookInput {
     #[serde(default)]
     cwd: Option<String>,
@@ -20,65 +30,141 @@ struct HookInput {
     tool_name: String,
     #[serde(default)]
     tool_input: Value,
+    // Cursor sends per-event fields instead of tool_name/tool_input.
+    #[serde(default)]
+    hook_event_name: Option<String>,
+    #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    workspace_roots: Vec<String>,
 }
 
-/// Read the hook input from stdin and print the decision, if any. If the
-/// config or the input can't be read the hook asks rather than letting the
-/// call through: Claude Code treats a failing hook as "allow".
-pub fn run(config: anyhow::Result<Config>) -> anyhow::Result<()> {
+/// One tool call, normalized across agents.
+struct Call {
+    tool: String,
+    input: Value,
+    cwd: String,
+    /// Cursor's hook event, which decides the answer's shape.
+    event: Option<String>,
+}
+
+impl Call {
+    fn from(input: HookInput) -> Self {
+        let cwd = input
+            .cwd
+            .or_else(|| input.workspace_roots.first().cloned())
+            .unwrap_or_else(|| "/".into());
+        let event = input.hook_event_name;
+        let (tool, args) = match event.as_deref() {
+            Some("beforeReadFile") => ("Read".to_string(), json!({ "file_path": input.file_path })),
+            Some("beforeShellExecution") => {
+                ("Shell".to_string(), json!({ "command": input.command }))
+            }
+            _ => (input.tool_name, input.tool_input),
+        };
+        Self {
+            tool,
+            input: args,
+            cwd,
+            event,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Allow,
+    Ask(String),
+    Deny(String),
+}
+
+/// Read the hook input from stdin and print the agent's answer. If the
+/// config or the input can't be read the hook asks (or denies) rather than
+/// letting the call through: agents treat a failing hook as "allow".
+pub fn run(agent: Agent, config: anyhow::Result<Config>) -> anyhow::Result<()> {
     let mut raw = String::new();
     let read = std::io::stdin()
         .take(8 * 1024 * 1024)
         .read_to_string(&mut raw)
         .map_err(anyhow::Error::from)
         .and_then(|_| Ok(serde_json::from_str::<HookInput>(&raw)?));
-    let decision = match (config, read) {
-        (Ok(config), Ok(input)) => decide(&config, &input),
-        (Err(e), _) | (_, Err(e)) => Some(failure_answer(&e)),
+    let (verdict, event) = match (config, read) {
+        (Ok(config), Ok(input)) => {
+            let call = Call::from(input);
+            (decide(&config, &call), call.event)
+        }
+        (Err(e), _) | (_, Err(e)) => (failure(&e), None),
     };
-    if let Some(out) = decision {
+    if let Some(out) = render(agent, event.as_deref(), verdict) {
         println!("{out}");
     }
     Ok(())
 }
 
-fn failure_answer(e: &anyhow::Error) -> Value {
-    answer(
-        "ask",
-        format!(
-            "Sentinel couldn't check this tool call ({e:#}); approve it only if you expected it."
-        ),
-    )
+fn failure(e: &anyhow::Error) -> Verdict {
+    Verdict::Ask(format!(
+        "Sentinel couldn't check this tool call ({e:#}); approve it only if you expected it."
+    ))
 }
 
-fn answer(decision: &str, reason: String) -> Value {
-    json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": decision,
-            "permissionDecisionReason": reason,
+/// The agent-specific answer, or `None` for "no objection".
+fn render(agent: Agent, event: Option<&str>, verdict: Verdict) -> Option<Value> {
+    match agent {
+        Agent::ClaudeCode => {
+            let (decision, reason) = match verdict {
+                Verdict::Allow => return None,
+                Verdict::Ask(r) => ("ask", r),
+                Verdict::Deny(r) => ("deny", r),
+            };
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": decision,
+                    "permissionDecisionReason": reason,
+                }
+            }))
         }
-    })
+        // Gemini CLI has no "ask": a pause rule denies with a reason the
+        // agent relays, so you can approve by changing the rule.
+        Agent::GeminiCli => match verdict {
+            Verdict::Allow => None,
+            Verdict::Ask(r) | Verdict::Deny(r) => Some(json!({ "decision": "deny", "reason": r })),
+        },
+        // Cursor treats missing or invalid output from a permission hook as
+        // a block, so it always gets an answer. File reads can't "ask".
+        Agent::Cursor => {
+            let can_ask = event != Some("beforeReadFile");
+            let (permission, reason) = match verdict {
+                Verdict::Allow => return Some(json!({ "permission": "allow" })),
+                Verdict::Ask(r) if can_ask => ("ask", r),
+                Verdict::Ask(r) | Verdict::Deny(r) => ("deny", r),
+            };
+            Some(
+                json!({ "permission": permission, "user_message": reason, "agent_message": reason }),
+            )
+        }
+    }
 }
 
-fn decide(config: &Config, input: &HookInput) -> Option<Value> {
-    let cwd = input.cwd.as_deref().unwrap_or("/");
-    let (hit, path) = candidates(&input.tool_name, &input.tool_input, cwd, config.home())
+fn decide(config: &Config, call: &Call) -> Verdict {
+    let Some((hit, path)) = candidates(&call.tool, &call.input, &call.cwd, config.home())
         .into_iter()
         .filter_map(|p| config.protected(&p).map(|hit| (hit, p)))
-        .max_by_key(|(hit, _)| rank(hit))?;
-    let decision = match hit.action {
-        RuleAction::Alert => return None,
-        RuleAction::Pause => "ask",
-        RuleAction::Block => "deny",
+        .max_by_key(|(hit, _)| rank(hit))
+    else {
+        return Verdict::Allow;
     };
-    Some(answer(
-        decision,
-        format!(
-            "Sentinel: {} touches {path}, which is protected by \"{}\".",
-            input.tool_name, hit.rule
-        ),
-    ))
+    let reason = format!(
+        "Sentinel: {} touches {path}, which is protected by \"{}\".",
+        call.tool, hit.rule
+    );
+    match hit.action {
+        RuleAction::Alert => Verdict::Allow,
+        RuleAction::Pause => Verdict::Ask(reason),
+        RuleAction::Block => Verdict::Deny(reason),
+    }
 }
 
 fn rank(hit: &RuleHit) -> u8 {
@@ -89,19 +175,39 @@ fn rank(hit: &RuleHit) -> u8 {
     }
 }
 
+/// Tool-input keys that hold a path, across Claude Code and Gemini CLI.
+const PATH_KEYS: &[&str] = &[
+    "file_path",
+    "absolute_path",
+    "path",
+    "dir_path",
+    "directory",
+    "notebook_path",
+];
+
 /// Absolute paths the tool input may name.
 fn candidates(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let base = input.get("path").and_then(Value::as_str);
-    for key in ["file_path", "path", "notebook_path", "pattern", "glob"] {
-        let Some(s) = input.get(key).and_then(Value::as_str) else {
-            continue;
-        };
-        // A Grep `pattern` is a regex, not a path; only Glob's is a path.
-        if key == "pattern" && tool != "Glob" {
+    let base = ["path", "dir_path", "directory"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(Value::as_str));
+    let strings = PATH_KEYS
+        .iter()
+        .chain(&["pattern", "glob"])
+        .filter_map(|key| Some((*key, input.get(*key)?.as_str()?.to_string())));
+    // Gemini's read_many_files takes a list.
+    let listed = input
+        .get("paths")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| Some(("path", v.as_str()?.to_string())));
+    for (key, s) in strings.chain(listed).collect::<Vec<_>>() {
+        // A grep `pattern` is a regex, not a path; only a glob's is a path.
+        if key == "pattern" && !tool.eq_ignore_ascii_case("glob") {
             continue;
         }
-        let s = expand_vars(s, home);
+        let s = expand_vars(&s, home);
         let joined = match (key, base) {
             ("pattern" | "glob", Some(base)) if !is_absolute(&s) && !s.starts_with('~') => {
                 format!("{}/{s}", base.trim_end_matches('/'))
@@ -207,21 +313,51 @@ fn resolve(path: &str, cwd: &str, home: &str) -> String {
     out.to_string_lossy().into_owned()
 }
 
-pub const SETTINGS_SNIPPET: &str = r#"Add this to ~/.claude/settings.json (merge with any existing "hooks"):
+/// How to install the hook for each agent.
+pub fn settings_snippet(agent: Agent) -> &'static str {
+    match agent {
+        Agent::ClaudeCode => {
+            r#"Add to ~/.claude/settings.json (merge with any existing "hooks"):
 
 {
   "hooks": {
     "PreToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [{ "type": "command", "command": "sentinel hook claude-code" }]
-      }
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "sentinel hook claude-code" }] }
     ]
   }
 }
 
-Rules with action = "pause" make Claude Code ask before the tool runs;
-action = "block" denies the call. Alert-only rules let it through."#;
+pause rules make Claude Code ask before the tool runs; block rules deny it."#
+        }
+        Agent::GeminiCli => {
+            r#"Add to ~/.gemini/settings.json (merge with any existing "hooks"):
+
+{
+  "hooks": {
+    "BeforeTool": [
+      { "matcher": ".*", "hooks": [{ "type": "command", "command": "sentinel hook gemini-cli" }] }
+    ]
+  }
+}
+
+Gemini CLI can't ask, so pause and block rules both deny, with a reason."#
+        }
+        Agent::Cursor => {
+            r#"Add to ~/.cursor/hooks.json (merge with any existing hooks):
+
+{
+  "version": 1,
+  "hooks": {
+    "beforeReadFile": [{ "command": "sentinel hook cursor", "failClosed": true }],
+    "beforeShellExecution": [{ "command": "sentinel hook cursor", "failClosed": true }]
+  }
+}
+
+pause rules ask before shell commands and deny file reads (Cursor can't ask
+for reads); block rules deny both."#
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -249,16 +385,18 @@ mod tests {
         Config::compile(file, "/Users/me").unwrap()
     }
 
-    fn input(tool: &str, tool_input: Value) -> HookInput {
-        HookInput {
+    fn input(tool: &str, tool_input: Value) -> Call {
+        Call::from(HookInput {
             cwd: Some("/Users/me/code/app".into()),
             tool_name: tool.into(),
             tool_input,
-        }
+            ..Default::default()
+        })
     }
 
-    fn decision(v: Option<Value>) -> Option<String> {
-        v.map(|v| {
+    /// Claude Code's decision for a verdict.
+    fn decision(v: Verdict) -> Option<String> {
+        render(Agent::ClaudeCode, None, v).map(|v| {
             v["hookSpecificOutput"]["permissionDecision"]
                 .as_str()
                 .unwrap()
@@ -300,13 +438,21 @@ mod tests {
     #[test]
     fn alert_rules_and_ordinary_paths_pass() {
         let c = config();
-        assert!(decide(&c, &input("Read", json!({"file_path": ".env"}))).is_none());
-        assert!(decide(&c, &input("Edit", json!({"file_path": "src/main.rs"}))).is_none());
-        assert!(decide(
-            &c,
-            &input("Grep", json!({"pattern": "clients/", "path": "src"}))
-        )
-        .is_none());
+        assert_eq!(
+            decide(&c, &input("Read", json!({"file_path": ".env"}))),
+            Verdict::Allow
+        );
+        assert_eq!(
+            decide(&c, &input("Edit", json!({"file_path": "src/main.rs"}))),
+            Verdict::Allow
+        );
+        assert_eq!(
+            decide(
+                &c,
+                &input("Grep", json!({"pattern": "clients/", "path": "src"}))
+            ),
+            Verdict::Allow
+        );
     }
 
     #[test]
@@ -336,14 +482,71 @@ mod tests {
     }
 
     #[test]
-    fn broken_config_asks_instead_of_allowing() {
-        let err = anyhow::anyhow!("bad toml");
-        // `run` reads stdin, so check the decision it builds for errors.
-        let v = answer(
-            "ask",
-            format!("Sentinel couldn't check this tool call ({err:#})"),
+    fn broken_config_never_allows() {
+        let v = || failure(&anyhow::anyhow!("bad toml"));
+        assert_eq!(decision(v()).as_deref(), Some("ask"));
+        assert_eq!(
+            render(Agent::GeminiCli, None, v()).unwrap()["decision"],
+            "deny"
         );
-        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
+        assert_eq!(
+            render(Agent::Cursor, Some("beforeReadFile"), v()).unwrap()["permission"],
+            "deny"
+        );
+    }
+
+    #[test]
+    fn gemini_cli_tool_calls() {
+        let c = config();
+        let read = input(
+            "read_file",
+            json!({"absolute_path": "/Users/me/clients/a.md"}),
+        );
+        let v = render(Agent::GeminiCli, None, decide(&c, &read)).unwrap();
+        assert_eq!(v["decision"], "deny");
+        assert!(v["reason"].as_str().unwrap().contains("Client work"));
+        let many = input(
+            "read_many_files",
+            json!({"paths": ["src/a.rs", "~/.ssh/id_rsa"]}),
+        );
+        assert!(matches!(decide(&c, &many), Verdict::Deny(_)));
+        let shell = input("run_shell_command", json!({"command": "cat ~/.ssh/config"}));
+        assert!(matches!(decide(&c, &shell), Verdict::Deny(_)));
+        let fine = input(
+            "read_file",
+            json!({"absolute_path": "/Users/me/code/app/a.rs"}),
+        );
+        assert_eq!(render(Agent::GeminiCli, None, decide(&c, &fine)), None);
+    }
+
+    #[test]
+    fn cursor_events() {
+        let c = config();
+        let event = |name: &str, extra: Value| {
+            let mut v = json!({"hook_event_name": name, "workspace_roots": ["/Users/me/code/app"]});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Call::from(serde_json::from_value(v).unwrap())
+        };
+        let read = event(
+            "beforeReadFile",
+            json!({"file_path": "/Users/me/clients/a.md", "content": "x"}),
+        );
+        let v = render(Agent::Cursor, read.event.as_deref(), decide(&c, &read)).unwrap();
+        assert_eq!(v["permission"], "deny", "reads can't ask");
+        let shell = event(
+            "beforeShellExecution",
+            json!({"command": "cat ../../clients/a.md", "cwd": "/Users/me/code/app"}),
+        );
+        let v = render(Agent::Cursor, shell.event.as_deref(), decide(&c, &shell)).unwrap();
+        assert_eq!(v["permission"], "ask");
+        let fine = event(
+            "beforeReadFile",
+            json!({"file_path": "/Users/me/code/app/a.rs"}),
+        );
+        let v = render(Agent::Cursor, fine.event.as_deref(), decide(&c, &fine)).unwrap();
+        assert_eq!(v["permission"], "allow");
     }
 
     #[test]

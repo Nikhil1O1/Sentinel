@@ -25,9 +25,11 @@ It runs on your machine only. Nothing is uploaded.
 3. **Linux and Windows.** Done, with limits. Linux watches and can refuse
    "block" items before they're opened (on kernels built with that feature).
    Windows watches and freezes; it can't refuse in advance.
-4. **Before-access protection for every tool on macOS.** Waiting on Apple's
-   Endpoint Security approval, which only Apple can grant. The optional network
-   filter is not planned.
+4. **Before-access protection beyond Claude Code.** Partly done. Gemini CLI
+   and Cursor are now stopped before the access through their own hook
+   systems, on every OS. Stopping *any* program in advance on macOS still
+   needs Apple's Endpoint Security approval, which only Apple can grant. The
+   optional network filter is not planned.
 
 ---
 
@@ -86,11 +88,14 @@ Enter for another); it is exchanged for a separate random secret in an
 Requests whose `Host` isn't loopback are refused (DNS rebinding), POSTs with a
 foreign `Origin` are refused.
 
-### Claude Code hook
-`sentinel hook claude-code` is a `PreToolUse` hook: it checks the paths a tool
-call names (file paths, Glob patterns, words of Bash commands) against the
-rules and answers `ask` for pause rules and `deny` for block rules, so Claude
-Code stops before the access on any OS, without root.
+### Agent hooks
+`sentinel hook claude-code|gemini-cli|cursor` runs as the agent's pre-tool hook
+(Claude Code `PreToolUse`, Gemini CLI `BeforeTool`, Cursor `beforeReadFile` /
+`beforeShellExecution`). It checks the paths a call names (file paths, path
+lists, glob patterns, words of shell commands, following `cd`) against the
+rules: block rules deny; pause rules ask where the agent can ask (Claude Code,
+Cursor shell commands) and deny where it can't (Gemini CLI, Cursor file
+reads). Unreadable config or input never results in "allow".
 
 ### Known gaps
 - Agents launched before Sentinel are detected but their earlier accesses are lost.

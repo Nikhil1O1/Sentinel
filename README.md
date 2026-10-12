@@ -46,16 +46,21 @@ match = ["my-agent"]    # program name, or a glob over the full path
 ignore = ["~/scratch/**"]
 ```
 
-## Claude Code hook
+## Agent hooks (stop access before it happens)
 
-`sentinel hook print-config` prints the settings that make Claude Code ask
-before touching a `pause` path and refuse a `block` path, before the access
-happens.
+Claude Code, Gemini CLI and Cursor can run a command before each tool call.
+`sentinel hook <agent>` is that command: it refuses tool calls that touch a
+`block` path and asks first (where the agent can ask) for `pause` paths. It
+needs no root and works on every OS.
+
+```sh
+sentinel hook print-config claude-code   # or gemini-cli, cursor
+```
 
 ## Platforms
 
 | | Watch | Pause | Refuse before access |
 |---|---|---|---|
-| macOS | `eslogger` | yes | Claude Code hook only |
-| Linux | `fanotify` | yes | yes (`block` rules) |
-| Windows | ETW (untested) | yes | Claude Code hook only |
+| macOS | `eslogger` | yes | agent hooks (Claude Code, Gemini CLI, Cursor) |
+| Linux | `fanotify` | yes | yes (`block` rules), plus agent hooks |
+| Windows | ETW (untested) | yes | agent hooks |
