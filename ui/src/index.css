@@ -1,0 +1,19 @@
+@import "tailwindcss";
+
+/* Dark mode follows a `.dark` class on <html>, set from the OS preference or ?theme=. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  @apply bg-white text-[13px] text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100;
+}
