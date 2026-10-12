@@ -531,14 +531,14 @@ impl Engine {
         }
         let process = self
             .process(session_id, pid)
-            .map(|p| p.executable.as_str())
-            .filter(|e| !e.is_empty())
-            .unwrap_or(executable);
+            .map(display_name)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| basename(executable));
         Some(Access {
             session_id,
             ts,
             pid,
-            process: basename(process).to_string(),
+            process: process.to_string(),
             kind,
             path: path.to_string(),
             to_path: to_path.map(String::from),
@@ -655,6 +655,17 @@ fn process_info(
     }
 }
 
+/// `argv[0]`'s basename when there is one: some agents run from versioned
+/// binaries (`…/claude/versions/2.1.296`) whose file name means nothing.
+fn display_name(p: &ProcessInfo) -> &str {
+    p.command
+        .args()
+        .first()
+        .map(|a| basename(a))
+        .filter(|a| !a.is_empty())
+        .unwrap_or_else(|| basename(&p.executable))
+}
+
 fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
@@ -743,6 +754,9 @@ mod tests {
         let head = &s.paths["/Users/me/code/app/.git/HEAD"];
         assert_eq!(head.counts[&AccessKind::Read], 1);
         assert!(head.processes.contains("git"));
+        assert!(s.paths["/Users/me/code/app/src"]
+            .processes
+            .contains("claude"));
         assert!(s.paths["/Users/me/code/app/src"].is_dir);
     }
 

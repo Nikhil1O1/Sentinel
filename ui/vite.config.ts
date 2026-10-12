@@ -2,10 +2,17 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
-// Tauri loads the built files from disk, so assets must use relative paths.
+// Built files are embedded in the `sentinel` binary and served from its root.
+// In dev, API calls go to a running `sentinel` (e.g. `sentinel demo`).
 export default defineConfig({
-  base: "./",
+  base: "/",
   plugins: [react(), tailwindcss()],
-  server: { port: 5173, strictPort: true },
-  preview: { port: 4173, strictPort: true },
+  server: {
+    port: 5173,
+    strictPort: true,
+    proxy: {
+      "/api": { target: "http://127.0.0.1:7878", changeOrigin: true },
+      "/auth": { target: "http://127.0.0.1:7878", changeOrigin: true },
+    },
+  },
 });
