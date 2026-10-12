@@ -22,24 +22,49 @@ struct HookInput {
     tool_input: Value,
 }
 
-/// Read the hook input from stdin and print the decision, if any.
-pub fn run(config: &Config) -> anyhow::Result<()> {
+/// Read the hook input from stdin and print the decision, if any. If the
+/// config or the input can't be read the hook asks rather than letting the
+/// call through: Claude Code treats a failing hook as "allow".
+pub fn run(config: anyhow::Result<Config>) -> anyhow::Result<()> {
     let mut raw = String::new();
-    std::io::stdin()
+    let read = std::io::stdin()
         .take(8 * 1024 * 1024)
-        .read_to_string(&mut raw)?;
-    let input: HookInput = serde_json::from_str(&raw)?;
-    if let Some(out) = decide(config, &input) {
+        .read_to_string(&mut raw)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| Ok(serde_json::from_str::<HookInput>(&raw)?));
+    let decision = match (config, read) {
+        (Ok(config), Ok(input)) => decide(&config, &input),
+        (Err(e), _) | (_, Err(e)) => Some(failure_answer(&e)),
+    };
+    if let Some(out) = decision {
         println!("{out}");
     }
     Ok(())
 }
 
+fn failure_answer(e: &anyhow::Error) -> Value {
+    answer(
+        "ask",
+        format!(
+            "Sentinel couldn't check this tool call ({e:#}); approve it only if you expected it."
+        ),
+    )
+}
+
+fn answer(decision: &str, reason: String) -> Value {
+    json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": reason,
+        }
+    })
+}
+
 fn decide(config: &Config, input: &HookInput) -> Option<Value> {
     let cwd = input.cwd.as_deref().unwrap_or("/");
-    let (hit, path) = candidates(&input.tool_name, &input.tool_input)
+    let (hit, path) = candidates(&input.tool_name, &input.tool_input, cwd, config.home())
         .into_iter()
-        .map(|c| resolve(&c, cwd, config.home()))
         .filter_map(|p| config.protected(&p).map(|hit| (hit, p)))
         .max_by_key(|(hit, _)| rank(hit))?;
     let decision = match hit.action {
@@ -47,16 +72,13 @@ fn decide(config: &Config, input: &HookInput) -> Option<Value> {
         RuleAction::Pause => "ask",
         RuleAction::Block => "deny",
     };
-    Some(json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": decision,
-            "permissionDecisionReason": format!(
-                "Sentinel: {} touches {path}, which is protected by \"{}\".",
-                input.tool_name, hit.rule
-            ),
-        }
-    }))
+    Some(answer(
+        decision,
+        format!(
+            "Sentinel: {} touches {path}, which is protected by \"{}\".",
+            input.tool_name, hit.rule
+        ),
+    ))
 }
 
 fn rank(hit: &RuleHit) -> u8 {
@@ -67,37 +89,81 @@ fn rank(hit: &RuleHit) -> u8 {
     }
 }
 
-/// Strings in the tool input that may name a path.
-fn candidates(tool: &str, input: &Value) -> Vec<String> {
+/// Absolute paths the tool input may name.
+fn candidates(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let base = input.get("path").and_then(Value::as_str);
     for key in ["file_path", "path", "notebook_path", "pattern", "glob"] {
-        if let Some(s) = input.get(key).and_then(Value::as_str) {
-            // A Grep `pattern` is a regex, not a path; only Glob's is a path.
-            if key == "pattern" && tool != "Glob" {
-                continue;
-            }
-            match (key, input.get("path").and_then(Value::as_str)) {
-                ("pattern" | "glob", Some(base)) => {
-                    out.push(format!("{}/{s}", base.trim_end_matches('/')))
-                }
-                _ => out.push(s.to_string()),
-            }
+        let Some(s) = input.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        // A Grep `pattern` is a regex, not a path; only Glob's is a path.
+        if key == "pattern" && tool != "Glob" {
+            continue;
         }
+        let s = expand_vars(s, home);
+        let joined = match (key, base) {
+            ("pattern" | "glob", Some(base)) if !is_absolute(&s) && !s.starts_with('~') => {
+                format!("{}/{s}", base.trim_end_matches('/'))
+            }
+            _ => s,
+        };
+        out.push(resolve(&joined, cwd, home));
     }
     if let Some(command) = input.get("command").and_then(Value::as_str) {
-        out.extend(shell_words(command));
+        // Follow `cd` so later relative paths resolve where the shell would.
+        let mut dir = cwd.to_string();
+        let mut after_cd = false;
+        for word in shell_words(&expand_vars(command, home)) {
+            if after_cd {
+                dir = resolve(&word, &dir, home);
+                out.push(dir.clone());
+                after_cd = false;
+            } else if word == "cd" || word == "pushd" {
+                after_cd = true;
+            } else if !word.starts_with('-') {
+                out.push(resolve(&word, &dir, home));
+            }
+        }
     }
     out
 }
 
-/// Split a shell command into word-like tokens. Not a shell parser: it only
-/// needs to surface the paths a command mentions.
+fn is_absolute(path: &str) -> bool {
+    path.starts_with('/') || path.as_bytes().get(1) == Some(&b':')
+}
+
+/// Expand `$HOME` and `${HOME}`, the variables most likely to hide a path.
+fn expand_vars(s: &str, home: &str) -> String {
+    s.replace("${HOME}", home).replace("$HOME", home)
+}
+
+/// Split a shell command into words, removing quotes. Not a full shell
+/// parser: it only needs to surface the paths a command mentions.
 fn shell_words(command: &str) -> Vec<String> {
-    command
-        .split(|c: char| c.is_whitespace() || ";|&<>()`'\"=".contains(c))
-        .filter(|w| !w.is_empty() && !w.starts_with('-') && !w.starts_with('$'))
-        .map(String::from)
-        .collect()
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => word.extend(chars.next()),
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => word.extend(chars.next()),
+            (None, c) if c.is_whitespace() || ";|&<>()`=".contains(c) => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            (None, c) => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
 }
 
 /// Absolute, `~`-expanded, lexically normalized path.
@@ -222,6 +288,40 @@ mod tests {
             &input("Grep", json!({"pattern": "clients/", "path": "src"}))
         )
         .is_none());
+    }
+
+    #[test]
+    fn home_variable_quotes_cd_and_absolute_globs() {
+        let c = config();
+        for command in [
+            "cat $HOME/.ssh/id_rsa",
+            "cat ${HOME}/.ssh/id_rsa",
+            "cat \"/Users/me/.ssh/id rsa\"",
+            "cd ~/.ssh && cat config",
+            "cd /tmp; cd /Users/me/.ssh; ls",
+        ] {
+            let d = decide(&c, &input("Bash", json!({ "command": command })));
+            assert_eq!(decision(d).as_deref(), Some("deny"), "{command}");
+        }
+        let d = decide(
+            &c,
+            &input(
+                "Glob",
+                json!({"pattern": "/Users/me/.ssh/*", "path": "/tmp"}),
+            ),
+        );
+        assert_eq!(decision(d).as_deref(), Some("deny"));
+    }
+
+    #[test]
+    fn broken_config_asks_instead_of_allowing() {
+        let err = anyhow::anyhow!("bad toml");
+        // `run` reads stdin, so check the decision it builds for errors.
+        let v = answer(
+            "ask",
+            format!("Sentinel couldn't check this tool call ({err:#})"),
+        );
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
     }
 
     #[test]

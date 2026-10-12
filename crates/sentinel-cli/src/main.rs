@@ -124,7 +124,7 @@ fn main() -> anyhow::Result<()> {
             let data_dir = data_dir.unwrap_or_else(|| paths::default_data_dir(&home));
             restore(&mut engine, &data_dir.join("journal.jsonl"))?;
             engine.close_restored();
-            run_server(Hub::new(engine, None, "journal", false), serve)
+            run_server(Hub::new(engine, "journal", false), serve)
         }
         Cmd::Replay {
             capture,
@@ -133,12 +133,7 @@ fn main() -> anyhow::Result<()> {
             home,
         } => {
             let home = home.unwrap_or_else(paths::user_home);
-            let hub = Hub::new(
-                Engine::new(load_config(&config, &home)?),
-                None,
-                "replay",
-                false,
-            );
+            let hub = Hub::new(Engine::new(load_config(&config, &home)?), "replay", false);
             let stats =
                 sentinel_sensor::replay(&capture, |e| hub.handle(&e), |_| hub.count_unparsed())
                     .with_context(|| format!("reading {}", capture.display()))?;
@@ -150,7 +145,7 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Demo { serve, live } => {
             let config = Config::compile(demo::config_file(), demo::HOME)?;
-            let hub = Hub::new(Engine::new(config), None, "demo", false);
+            let hub = Hub::new(Engine::new(config), "demo", false);
             let events = demo::events();
             if live {
                 let feeder = Arc::clone(&hub);
@@ -171,7 +166,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Hook { which } => match which {
             HookCmd::ClaudeCode { config } => {
                 let home = paths::user_home();
-                hook::run(&load_config(&config, &home)?)
+                hook::run(load_config(&config, &home))
             }
             HookCmd::PrintConfig => {
                 println!("{}", hook::SETTINGS_SNIPPET);
@@ -218,6 +213,14 @@ fn watch(
     }
     let data_dir = data_dir.unwrap_or_else(|| paths::default_data_dir(&home));
     let journal_path = data_dir.join("journal.jsonl");
+    let frozen_path = data_dir.join("frozen.json");
+    // A previous run that was killed may have left agents stopped.
+    hub::thaw_from_file(&frozen_path);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        hub::thaw_all_frozen();
+        default_hook(info);
+    }));
     let mut engine = Engine::new(config);
     restore(&mut engine, &journal_path)?;
     let closed = engine.close_restored();
@@ -236,15 +239,15 @@ fn watch(
     let journal = Journal::open(&journal_path)
         .with_context(|| format!("opening {}", journal_path.display()))?;
     let freeze = !no_freeze && cfg!(any(unix, windows));
-    let hub = Hub::new(engine, Some(journal), "live", freeze);
+    let gated = blocks && sentinel_sensor::GATE_SUPPORTED;
+    let hub = Hub::with_journal(engine, journal, frozen_path, freeze, gated);
     hub.publish(&closed);
     // Only ask the OS to hold opens for us when a block rule needs it: every
     // open on the machine waits for the gate.
-    let gate: Option<sentinel_sensor::Gate> =
-        (blocks && sentinel_sensor::GATE_SUPPORTED).then(|| {
-            let hub = Arc::clone(&hub);
-            Arc::new(move |e: &sentinel_sensor::SensorEvent| hub.gate(e)) as sentinel_sensor::Gate
-        });
+    let gate: Option<sentinel_sensor::Gate> = gated.then(|| {
+        let hub = Arc::clone(&hub);
+        Arc::new(move |e: &sentinel_sensor::SensorEvent| hub.gate(e)) as sentinel_sensor::Gate
+    });
     let mut source = sentinel_sensor::live_source(gate)?;
 
     let running = sentinel_sensor::snapshot();
@@ -266,12 +269,6 @@ fn watch(
         eprintln!("sentinel: {message}");
         sensor_hub.set_watching(false, Some(message));
         sensor_hub.flush();
-    });
-
-    let flusher = Arc::clone(&hub);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(1));
-        flusher.flush();
     });
 
     let result = run_server(Arc::clone(&hub), serve);
@@ -307,25 +304,43 @@ fn warn_if_inside_session(hub: &Hub, running: &[RunningProcess]) {
     }
 }
 
+/// How long open connections get to finish once shutdown starts.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
 fn run_server(hub: Arc<Hub>, serve: ServeArgs) -> anyhow::Result<()> {
-    let token = server::new_token();
-    let state = AppState {
-        hub,
-        token: token.clone(),
-        port: serve.port,
-    };
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
-        let server = tokio::spawn(server::serve(state));
-        // Give the bind a moment so a port clash is reported before the link.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if server.is_finished() {
-            return server.await?;
+        let listener = server::bind(serve.port)
+            .await
+            .with_context(|| format!("listening on 127.0.0.1:{}", serve.port))?;
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let state = AppState::new(hub, serve.port, stop_rx);
+        eprintln!("sentinel: open {}", state.login_link());
+        eprintln!("sentinel: each link works once; press Enter for a new one");
+
+        // Enter on the terminal prints a fresh single-use link.
+        let links = state.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            while std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
+                eprintln!("sentinel: open {}", links.login_link());
+                line.clear();
+            }
+        });
+
+        let mut server = tokio::spawn(server::serve(listener, state));
+        tokio::select! {
+            result = &mut server => return result?,
+            _ = server::shutdown_signal() => {}
         }
-        eprintln!(
-            "sentinel: open http://127.0.0.1:{}/auth?token={token}",
-            serve.port
-        );
-        server.await?
+        eprintln!("sentinel: stopping");
+        let _ = stop_tx.send(true);
+        match tokio::time::timeout(SHUTDOWN_GRACE, &mut server).await {
+            Ok(result) => result?,
+            Err(_) => {
+                server.abort();
+                Ok(())
+            }
+        }
     })
 }

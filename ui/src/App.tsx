@@ -51,7 +51,12 @@ export default function App() {
 
   const refreshDetail = useCallback(() => {
     const r = routeRef.current;
-    if (r.view === "session") guard(api.session(r.id), setDetail);
+    if (r.view !== "session") return;
+    // Drop replies that arrive after the user moved to another session.
+    guard(api.session(r.id), (d) => {
+      const now = routeRef.current;
+      if (now.view === "session" && now.id === d.summary.id) setDetail(d);
+    });
   }, [guard]);
 
   useEffect(() => {
@@ -93,6 +98,10 @@ export default function App() {
       schedule("session_id" in event ? event.session_id : "id" in event ? event.id : null);
     };
     source.addEventListener("resync", () => schedule(null));
+    // After a reconnect, refetch what was missed; on errors, refetching also
+    // surfaces a 401 (Sentinel restarted with a new secret) as the login screen.
+    source.onopen = () => schedule(null);
+    source.onerror = () => schedule(null);
     return () => {
       source.close();
       clearTimeout(listTimer);

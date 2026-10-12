@@ -1,13 +1,16 @@
 //! Local web server: the UI, a JSON API and a Server-Sent Events stream.
 //!
 //! Binds loopback only. Every request must carry a loopback `Host` header
-//! (DNS rebinding) and, apart from the one-time login link, the session
-//! cookie. Resuming or killing a session is refused when the request comes
-//! from a process inside a watched session, so an agent can't approve itself.
+//! (DNS rebinding) and, apart from the login link, the session cookie. Login
+//! links are single-use nonces exchanged for a separate cookie secret, so a
+//! link left in browser history is worthless. Resuming or killing a session
+//! is refused when the request comes from a process inside a watched session,
+//! or from a process Sentinel can't identify, so an agent can't approve
+//! itself.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
@@ -40,8 +43,31 @@ struct Assets;
 #[derive(Clone)]
 pub struct AppState {
     pub hub: Arc<Hub>,
-    pub token: String,
     pub port: u16,
+    /// The cookie value; never shown anywhere.
+    secret: String,
+    /// The current login-link nonce, cleared once used.
+    login: Arc<Mutex<Option<String>>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+impl AppState {
+    pub fn new(hub: Arc<Hub>, port: u16, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self {
+            hub,
+            port,
+            secret: new_token(),
+            login: Arc::new(Mutex::new(None)),
+            shutdown,
+        }
+    }
+
+    /// A fresh single-use login link; any earlier unused link stops working.
+    pub fn login_link(&self) -> String {
+        let nonce = new_token();
+        *self.login.lock().unwrap_or_else(|e| e.into_inner()) = Some(nonce.clone());
+        format!("http://127.0.0.1:{}/auth?token={nonce}", self.port)
+    }
 }
 
 pub fn router(state: AppState) -> Router {
@@ -66,17 +92,36 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-pub async fn serve(state: AppState) -> anyhow::Result<()> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], state.port));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+pub async fn bind(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
+    Ok(tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await?)
+}
+
+pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> anyhow::Result<()> {
+    let mut shutdown = state.shutdown.clone();
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.wait_for(|stop| *stop).await;
+        })
         .await?;
     Ok(())
 }
 
-async fn shutdown_signal() {
+/// Resolves on Ctrl-C, and on Unix also on SIGTERM and SIGHUP (terminal
+/// closed), so every way of stopping Sentinel thaws frozen sessions.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+            _ = hup.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
 
@@ -121,7 +166,7 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 async fn require_cookie(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    if !has_cookie(req.headers(), &state.token) {
+    if !has_cookie(req.headers(), &state.secret) {
         return (
             StatusCode::UNAUTHORIZED,
             "open the login link Sentinel printed",
@@ -154,12 +199,26 @@ struct AuthQuery {
 }
 
 async fn auth(State(state): State<AppState>, Query(q): Query<AuthQuery>) -> Response {
-    if !constant_eq(q.token.as_bytes(), state.token.as_bytes()) {
-        return (StatusCode::UNAUTHORIZED, "invalid or expired link").into_response();
+    let valid = {
+        let mut login = state.login.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = login
+            .as_deref()
+            .is_some_and(|nonce| constant_eq(q.token.as_bytes(), nonce.as_bytes()));
+        if ok {
+            *login = None;
+        }
+        ok
+    };
+    if !valid {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "this login link was already used or has expired; press Enter in Sentinel's terminal for a new one",
+        )
+            .into_response();
     }
     let cookie = format!(
         "{COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
-        state.token
+        state.secret
     );
     let mut res = Redirect::to("/").into_response();
     res.headers_mut().insert(
@@ -180,36 +239,43 @@ async fn sessions(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 #[derive(Serialize)]
-struct PathEntry<'a> {
-    path: &'a str,
+struct PathEntry {
+    path: String,
     #[serde(flatten)]
-    stats: &'a PathStats,
+    stats: PathStats,
 }
 
 #[derive(Serialize)]
-struct SessionDetail<'a> {
+struct SessionDetail {
     summary: SessionSummary,
-    processes: &'a [ProcessInfo],
-    paths: Vec<PathEntry<'a>>,
-    recent: Vec<&'a Access>,
-    alerts: &'a [Access],
+    processes: Vec<ProcessInfo>,
+    paths: Vec<PathEntry>,
+    recent: Vec<Access>,
+    alerts: Vec<Access>,
 }
 
 async fn session(State(state): State<AppState>, Path(id): Path<SessionId>) -> Response {
-    let engine = state.hub.engine();
-    let Some(s) = engine.session(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let detail = SessionDetail {
-        summary: s.summary(),
-        processes: &s.processes,
-        paths: s
-            .paths
-            .iter()
-            .map(|(path, stats)| PathEntry { path, stats })
-            .collect(),
-        recent: s.recent.iter().rev().take(DETAIL_RECENT).collect(),
-        alerts: &s.alerts,
+    // Copy out under the engine lock and serialize after releasing it: the
+    // sensor thread (and on Linux, every gated open) waits on that lock.
+    let detail = {
+        let engine = state.hub.engine();
+        let Some(s) = engine.session(&id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        SessionDetail {
+            summary: s.summary(),
+            processes: s.processes.clone(),
+            paths: s
+                .paths
+                .iter()
+                .map(|(path, stats)| PathEntry {
+                    path: path.clone(),
+                    stats: stats.clone(),
+                })
+                .collect(),
+            recent: s.recent.iter().rev().take(DETAIL_RECENT).cloned().collect(),
+            alerts: s.alerts.clone(),
+        }
     };
     Json(detail).into_response()
 }
@@ -263,19 +329,21 @@ async fn release(
     Path(id): Path<SessionId>,
     kill: bool,
 ) -> Response {
-    if state.hub.status().freeze_enabled {
-        let pid = tokio::task::spawn_blocking(move || crate::peer::peer_pid(peer))
+    if state.hub.freeze_enabled() {
+        let port = state.port;
+        let pid = tokio::task::spawn_blocking(move || crate::peer::peer_pid(peer, port))
             .await
             .ok()
             .flatten();
-        if let Some(pid) = pid {
-            if state.hub.engine().session_of(pid).is_some() {
-                return (
-                    StatusCode::FORBIDDEN,
-                    "requests from a watched AI session can't resume or kill sessions",
-                )
-                    .into_response();
+        let refusal = match pid {
+            None => Some("Sentinel couldn't tell which program sent this request"),
+            Some(pid) if state.hub.engine().session_of(pid).is_some() => {
+                Some("requests from a watched AI session can't resume or kill sessions")
             }
+            Some(_) => None,
+        };
+        if let Some(reason) = refusal {
+            return (StatusCode::FORBIDDEN, reason).into_response();
         }
     }
     let hub = Arc::clone(&state.hub);
@@ -288,15 +356,24 @@ async fn release(
 }
 
 async fn live(State(state): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let stream = BroadcastStream::new(state.hub.subscribe()).map(|item| {
-        Ok(match item {
-            Ok(event) => Event::default()
-                .json_data(&event)
-                .unwrap_or_else(|_| Event::default().event("resync").data("")),
-            // The client fell behind; it should refetch instead.
-            Err(BroadcastStreamRecvError::Lagged(_)) => Event::default().event("resync").data(""),
-        })
-    });
+    let mut shutdown = state.shutdown.clone();
+    // Open streams would otherwise keep graceful shutdown waiting forever.
+    let stopping = async move {
+        let _ = shutdown.wait_for(|stop| *stop).await;
+    };
+    let stream = BroadcastStream::new(state.hub.subscribe())
+        .take_until(stopping)
+        .map(|item| {
+            Ok(match item {
+                Ok(event) => Event::default()
+                    .json_data(&event)
+                    .unwrap_or_else(|_| Event::default().event("resync").data("")),
+                // The client fell behind; it should refetch instead.
+                Err(BroadcastStreamRecvError::Lagged(_)) => {
+                    Event::default().event("resync").data("")
+                }
+            })
+        });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
@@ -343,18 +420,12 @@ mod tests {
     use sentinel_core::{Config, Engine};
     use tower::ServiceExt;
 
-    fn app() -> (Router, String) {
+    /// The app and its cookie secret.
+    fn app() -> (Router, AppState) {
         let engine = Engine::new(Config::defaults("/Users/me").unwrap());
-        let hub = Hub::new(engine, None, "demo", false);
-        let token = new_token();
-        (
-            router(AppState {
-                hub,
-                token: token.clone(),
-                port: 7878,
-            }),
-            token,
-        )
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state = AppState::new(Hub::new(engine, "demo", false), 7878, rx);
+        (router(state.clone()), state)
     }
 
     fn get(uri: &str, host: &str, cookie: Option<&str>) -> Request<Body> {
@@ -365,62 +436,89 @@ mod tests {
         b.body(Body::empty()).unwrap()
     }
 
-    #[tokio::test]
-    async fn host_and_cookie_are_required() {
-        let (app, token) = app();
-        let res = app
-            .clone()
-            .oneshot(get("/api/sessions", "evil.test:7878", Some(&token)))
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::MISDIRECTED_REQUEST);
-        let res = app
-            .clone()
-            .oneshot(get("/api/sessions", "127.0.0.1:7878", None))
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        let res = app
-            .clone()
-            .oneshot(get("/api/sessions", "127.0.0.1:7878", Some("nope")))
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        let res = app
-            .oneshot(get("/api/sessions", "localhost:7878", Some(&token)))
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+    async fn status_of(app: &Router, req: Request<Body>) -> StatusCode {
+        app.clone().oneshot(req).await.unwrap().status()
     }
 
     #[tokio::test]
-    async fn login_link_sets_an_httponly_cookie() {
-        let (app, token) = app();
+    async fn host_and_cookie_are_required() {
+        let (app, state) = app();
+        let secret = state.secret.as_str();
+        assert_eq!(
+            status_of(&app, get("/api/sessions", "evil.test:7878", Some(secret))).await,
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        assert_eq!(
+            status_of(&app, get("/api/sessions", "127.0.0.1:7878", None)).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status_of(&app, get("/api/sessions", "127.0.0.1:7878", Some("nope"))).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status_of(&app, get("/api/sessions", "localhost:7878", Some(secret))).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn login_link_is_single_use_and_sets_the_secret_cookie() {
+        let (app, state) = app();
+        let link = state.login_link();
+        let nonce = link.rsplit('=').next().unwrap();
+        assert_ne!(nonce, state.secret);
+        assert_eq!(
+            status_of(&app, get("/auth?token=wrong", "127.0.0.1:7878", None)).await,
+            StatusCode::UNAUTHORIZED
+        );
         let res = app
             .clone()
-            .oneshot(get("/auth?token=wrong", "127.0.0.1:7878", None))
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        let res = app
-            .oneshot(get(&format!("/auth?token={token}"), "127.0.0.1:7878", None))
+            .oneshot(get(&format!("/auth?token={nonce}"), "127.0.0.1:7878", None))
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         let cookie = res.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(cookie.contains(&state.secret));
         assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        // Used once: a second visit (say, from browser history) fails.
+        assert_eq!(
+            status_of(
+                &app,
+                get(&format!("/auth?token={nonce}"), "127.0.0.1:7878", None)
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
     async fn cross_origin_posts_are_refused() {
-        let (app, token) = app();
+        let (app, state) = app();
         let req = Request::post(format!("/api/sessions/{}/resume", uuid::Uuid::now_v7()))
             .header(header::HOST, "127.0.0.1:7878")
             .header(header::ORIGIN, "http://evil.test")
-            .header(header::COOKIE, format!("{COOKIE}={token}"))
+            .header(header::COOKIE, format!("{COOKIE}={}", state.secret))
             .body(Body::empty())
             .unwrap();
-        let res = app.oneshot(req).await.unwrap();
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(status_of(&app, req).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn live_stream_ends_on_shutdown() {
+        let engine = Engine::new(Config::defaults("/Users/me").unwrap());
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let state = AppState::new(Hub::new(engine, "demo", false), 7878, rx);
+        let res = router(state.clone())
+            .oneshot(get("/api/live", "127.0.0.1:7878", Some(&state.secret)))
+            .await
+            .unwrap();
+        tx.send(true).unwrap();
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            axum::body::to_bytes(res.into_body(), usize::MAX),
+        )
+        .await;
+        assert!(body.is_ok(), "stream should end once shutdown starts");
     }
 }

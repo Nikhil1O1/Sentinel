@@ -28,15 +28,20 @@ export function keep(entry: PathEntry, filter: TreeFilter, query: string): boole
 
 export function buildTree(entries: PathEntry[]): TreeNode {
   const root: TreeNode = mk("", "");
+  // Child lookup by name, so large folders don't make this quadratic.
+  const index = new Map<TreeNode, Map<string, TreeNode>>();
   for (const entry of entries) {
     const parts = entry.path.split("/").filter(Boolean);
     let node = root;
     let path = "";
     for (const part of parts) {
       path += "/" + part;
-      let child = node.children.find((c) => c.name === part);
+      let kids = index.get(node);
+      if (!kids) index.set(node, (kids = new Map()));
+      let child = kids.get(part);
       if (!child) {
         child = mk(part, path);
+        kids.set(part, child);
         node.children.push(child);
       }
       node = child;
