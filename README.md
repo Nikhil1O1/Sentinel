@@ -34,6 +34,8 @@ Open the `http://127.0.0.1:7878/auth?token=…` link Sentinel prints.
 `~/.config/sentinel/config.toml` extends the built-in rules:
 
 ```toml
+ignore = ["~/scratch/**"]   # top-level keys come before any [[table]]
+
 [[protect]]
 name = "Client work"
 paths = ["~/clients/**"]
@@ -42,8 +44,6 @@ action = "pause"        # alert | pause | block
 [[agent]]
 name = "My agent"
 match = ["my-agent"]    # program name, or a glob over the full path
-
-ignore = ["~/scratch/**"]
 ```
 
 ## Agent hooks (stop access before it happens)
