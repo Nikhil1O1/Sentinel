@@ -1,0 +1,33 @@
+[package]
+name = "sentinel-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "sentinel"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+toml = "1.0.7"
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false }
+getrandom = "0.3"
+mime_guess = "2"
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+sentinel-core = { path = "../sentinel-core" }
+sentinel-model.workspace = true
+sentinel-sensor = { path = "../sentinel-sensor" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

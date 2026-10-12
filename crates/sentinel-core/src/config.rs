@@ -192,7 +192,10 @@ fn default_ignore() -> Vec<String> {
 
 /// Rules compiled for matching.
 pub struct Config {
+    /// The file as loaded.
     pub file: ConfigFile,
+    /// Defaults merged with the file: the rules actually in force.
+    pub effective: ConfigFile,
     home: String,
     agents: Vec<CompiledAgent>,
     protect: Vec<CompiledProtect>,
@@ -246,6 +249,12 @@ impl Config {
         agents.extend(file.agents.iter().cloned());
         protect.extend(file.protect.iter().cloned());
         ignore.extend(file.ignore.iter().cloned());
+        let effective = ConfigFile {
+            replace_defaults: file.replace_defaults,
+            agents: agents.clone(),
+            protect: protect.clone(),
+            ignore: ignore.clone(),
+        };
 
         let agents = agents
             .into_iter()
@@ -273,6 +282,7 @@ impl Config {
         let ignore = glob_set("ignore", &ignore, &home)?;
         Ok(Self {
             file,
+            effective,
             home,
             agents,
             protect,
@@ -306,19 +316,33 @@ impl Config {
         })
     }
 
-    /// The first protected rule covering `path`.
+    /// The strictest protected rule covering `path` (block, then pause, then
+    /// alert); among equals, the first one listed.
     pub fn protected(&self, path: &str) -> Option<RuleHit> {
-        self.protect.iter().find_map(|rule| {
-            (rule.paths.is_match(path) && !rule.except.is_match(path)).then(|| RuleHit {
+        self.protect
+            .iter()
+            .filter(|rule| rule.paths.is_match(path) && !rule.except.is_match(path))
+            .fold(None::<&CompiledProtect>, |best, rule| match best {
+                Some(b) if strictness(b.action) >= strictness(rule.action) => Some(b),
+                _ => Some(rule),
+            })
+            .map(|rule| RuleHit {
                 rule: rule.name.clone(),
                 action: rule.action,
             })
-        })
     }
 
     /// Noise that isn't recorded (unless it's also protected).
     pub fn ignored(&self, path: &str) -> bool {
         self.ignore.is_match(path)
+    }
+}
+
+fn strictness(action: RuleAction) -> u8 {
+    match action {
+        RuleAction::Alert => 0,
+        RuleAction::Pause => 1,
+        RuleAction::Block => 2,
     }
 }
 
@@ -515,6 +539,27 @@ mod tests {
         assert!(c.ignored("/private/tmp/scratch/x"));
         // Defaults are still there.
         assert!(c.protected("/Users/me/.ssh/id_rsa").is_some());
+    }
+
+    #[test]
+    fn strictest_rule_wins_over_an_earlier_default() {
+        let file: ConfigFile = toml::from_str(
+            r#"
+            [[protect]]
+            name = "Keys"
+            paths = ["~/.ssh/**"]
+            action = "block"
+            "#,
+        )
+        .unwrap();
+        let c = Config::compile(file, HOME).unwrap();
+        let hit = c.protected("/Users/me/.ssh/id_ed25519").unwrap();
+        assert_eq!((hit.rule.as_str(), hit.action), ("Keys", RuleAction::Block));
+        // Equal strictness: the first listed (the default) is reported.
+        assert_eq!(
+            c.protected("/Users/me/.aws/config").unwrap().rule,
+            "Cloud credentials"
+        );
     }
 
     #[test]

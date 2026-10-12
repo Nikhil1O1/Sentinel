@@ -1,0 +1,313 @@
+mod demo;
+mod hook;
+mod hub;
+mod paths;
+mod peer;
+mod server;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use sentinel_core::journal::{self, Journal};
+use sentinel_core::{Config, Engine};
+use sentinel_sensor::RunningProcess;
+
+use crate::hub::Hub;
+use crate::server::AppState;
+
+/// Watches AI coding tools and shows which files and folders they touch.
+#[derive(Parser)]
+#[command(name = "sentinel", version)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(clap::Args, Clone)]
+struct ServeArgs {
+    /// Port for the local web UI (always bound to 127.0.0.1).
+    #[arg(long, default_value_t = 7878)]
+    port: u16,
+}
+
+#[derive(clap::Args, Clone)]
+struct ConfigArgs {
+    /// Config file [default: ~/.config/sentinel/config.toml].
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Watch live (needs root; on macOS also Full Disk Access for the terminal).
+    Watch {
+        #[command(flatten)]
+        serve: ServeArgs,
+        #[command(flatten)]
+        config: ConfigArgs,
+        /// Where the event journal is kept.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Treat pause rules as alerts instead of freezing processes.
+        #[arg(long)]
+        no_freeze: bool,
+    },
+    /// Show the sessions recorded in the journal, without watching.
+    Serve {
+        #[command(flatten)]
+        serve: ServeArgs,
+        #[command(flatten)]
+        config: ConfigArgs,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Load a recorded `eslogger --format json` capture and show it.
+    Replay {
+        capture: PathBuf,
+        #[command(flatten)]
+        serve: ServeArgs,
+        #[command(flatten)]
+        config: ConfigArgs,
+        /// Home directory the capture was recorded under, for `~` in rules.
+        #[arg(long)]
+        home: Option<String>,
+    },
+    /// Show made-up sessions, to try the UI without root.
+    Demo {
+        #[command(flatten)]
+        serve: ServeArgs,
+        /// Play the activity back over a minute instead of all at once.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Integrations that check tool calls before they run.
+    Hook {
+        #[command(subcommand)]
+        which: HookCmd,
+    },
+    /// Print the rules in force (defaults merged with the config file).
+    Rules {
+        #[command(flatten)]
+        config: ConfigArgs,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookCmd {
+    /// Claude Code PreToolUse hook: reads the tool call on stdin.
+    ClaudeCode {
+        #[command(flatten)]
+        config: ConfigArgs,
+    },
+    /// Print the Claude Code settings that install the hook.
+    PrintConfig,
+}
+
+fn main() -> anyhow::Result<()> {
+    match Cli::parse().command {
+        Cmd::Watch {
+            serve,
+            config,
+            data_dir,
+            no_freeze,
+        } => watch(serve, config, data_dir, no_freeze),
+        Cmd::Serve {
+            serve,
+            config,
+            data_dir,
+        } => {
+            let home = paths::user_home();
+            let mut engine = Engine::new(load_config(&config, &home)?);
+            let data_dir = data_dir.unwrap_or_else(|| paths::default_data_dir(&home));
+            restore(&mut engine, &data_dir.join("journal.jsonl"))?;
+            engine.close_restored();
+            run_server(Hub::new(engine, None, "journal", false), serve)
+        }
+        Cmd::Replay {
+            capture,
+            serve,
+            config,
+            home,
+        } => {
+            let home = home.unwrap_or_else(paths::user_home);
+            let hub = Hub::new(
+                Engine::new(load_config(&config, &home)?),
+                None,
+                "replay",
+                false,
+            );
+            let stats =
+                sentinel_sensor::replay(&capture, |e| hub.handle(&e), |_| hub.count_unparsed())
+                    .with_context(|| format!("reading {}", capture.display()))?;
+            eprintln!(
+                "sentinel: replayed {} events from {} lines ({} unparsed)",
+                stats.events, stats.lines, stats.unparsed
+            );
+            run_server(hub, serve)
+        }
+        Cmd::Demo { serve, live } => {
+            let config = Config::compile(demo::config_file(), demo::HOME)?;
+            let hub = Hub::new(Engine::new(config), None, "demo", false);
+            let events = demo::events();
+            if live {
+                let feeder = Arc::clone(&hub);
+                std::thread::spawn(move || {
+                    feeder.set_watching(true, Some("demo".into()));
+                    let gap = Duration::from_millis(60_000 / events.len().max(1) as u64);
+                    for e in events {
+                        feeder.handle(&e);
+                        std::thread::sleep(gap);
+                    }
+                });
+            } else {
+                events.iter().for_each(|e| hub.handle(e));
+                hub.set_watching(true, Some("demo".into()));
+            }
+            run_server(hub, serve)
+        }
+        Cmd::Hook { which } => match which {
+            HookCmd::ClaudeCode { config } => {
+                let home = paths::user_home();
+                hook::run(&load_config(&config, &home)?)
+            }
+            HookCmd::PrintConfig => {
+                println!("{}", hook::SETTINGS_SNIPPET);
+                Ok(())
+            }
+        },
+        Cmd::Rules { config } => {
+            let home = paths::user_home();
+            let config = load_config(&config, &home)?;
+            print!("{}", toml::to_string_pretty(&config.effective)?);
+            Ok(())
+        }
+    }
+}
+
+fn load_config(args: &ConfigArgs, home: &str) -> anyhow::Result<Config> {
+    let path = args
+        .config
+        .clone()
+        .unwrap_or_else(|| paths::default_config(home));
+    Config::load(&path, home).with_context(|| format!("loading {}", path.display()))
+}
+
+fn restore(engine: &mut Engine, path: &Path) -> anyhow::Result<()> {
+    let (events, skipped) =
+        journal::load(path).with_context(|| format!("reading {}", path.display()))?;
+    events.iter().for_each(|e| engine.apply(e));
+    if skipped > 0 {
+        eprintln!("sentinel: skipped {skipped} unreadable journal lines");
+    }
+    Ok(())
+}
+
+fn watch(
+    serve: ServeArgs,
+    config: ConfigArgs,
+    data_dir: Option<PathBuf>,
+    no_freeze: bool,
+) -> anyhow::Result<()> {
+    let home = paths::user_home();
+    let config = load_config(&config, &home)?;
+    if !paths::is_root() {
+        eprintln!("sentinel: not running as root; the OS will refuse the event stream");
+    }
+    let data_dir = data_dir.unwrap_or_else(|| paths::default_data_dir(&home));
+    let journal_path = data_dir.join("journal.jsonl");
+    let mut engine = Engine::new(config);
+    restore(&mut engine, &journal_path)?;
+    let closed = engine.close_restored();
+
+    let mut source = sentinel_sensor::live_source()?;
+    let journal = Journal::open(&journal_path)
+        .with_context(|| format!("opening {}", journal_path.display()))?;
+    let freeze = !no_freeze && cfg!(unix);
+    let hub = Hub::new(engine, Some(journal), "live", freeze);
+    hub.publish(&closed);
+
+    let running = sentinel_sensor::snapshot();
+    let seeded = hub.engine().seed(&running);
+    hub.publish(&seeded);
+    warn_if_inside_session(&hub, &running);
+
+    let stop = source.stop_handle();
+    let sensor_hub = Arc::clone(&hub);
+    let sensor = std::thread::spawn(move || {
+        sensor_hub.set_watching(true, None);
+        let result = source.run(&mut |e| sensor_hub.handle(&e), &mut |_| {
+            sensor_hub.count_unparsed()
+        });
+        let message = match &result {
+            Ok(_) => "event source ended".to_string(),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("sentinel: {message}");
+        sensor_hub.set_watching(false, Some(message));
+        sensor_hub.flush();
+    });
+
+    let flusher = Arc::clone(&hub);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        flusher.flush();
+    });
+
+    let result = run_server(Arc::clone(&hub), serve);
+    stop.stop();
+    let _ = sensor.join();
+    hub.release_all();
+    hub.flush();
+    result
+}
+
+/// If Sentinel was started from inside an agent's session (say, a terminal
+/// Claude Code opened), freezing that session would also freeze the shell
+/// Sentinel runs under.
+fn warn_if_inside_session(hub: &Hub, running: &[RunningProcess]) {
+    let engine = hub.engine();
+    let mut pid = std::process::id() as i32;
+    for _ in 0..64 {
+        let Some(p) = running.iter().find(|p| p.pid == pid) else {
+            return;
+        };
+        if let Some(id) = engine.session_of(p.ppid) {
+            let agent = engine
+                .session(&id)
+                .map(|s| s.info.agent.clone())
+                .unwrap_or_default();
+            eprintln!(
+                "sentinel: warning: started from inside a {agent} session; \
+                 pausing it would also pause the terminal running Sentinel"
+            );
+            return;
+        }
+        pid = p.ppid;
+    }
+}
+
+fn run_server(hub: Arc<Hub>, serve: ServeArgs) -> anyhow::Result<()> {
+    let token = server::new_token();
+    let state = AppState {
+        hub,
+        token: token.clone(),
+        port: serve.port,
+    };
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async move {
+        let server = tokio::spawn(server::serve(state));
+        // Give the bind a moment so a port clash is reported before the link.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if server.is_finished() {
+            return server.await?;
+        }
+        eprintln!(
+            "sentinel: open http://127.0.0.1:{}/auth?token={token}",
+            serve.port
+        );
+        server.await?
+    })
+}
