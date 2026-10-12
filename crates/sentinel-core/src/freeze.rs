@@ -1,5 +1,6 @@
 //! Freezing and thawing a session's processes. On Unix this is SIGSTOP /
-//! SIGCONT, which no process can catch or ignore. The OS reports accesses
+//! SIGCONT, which no process can catch or ignore; on Windows every thread of
+//! the process is suspended / resumed. The OS reports accesses
 //! after they happen, so a freeze stops what comes next, not the access that
 //! triggered it.
 
@@ -61,7 +62,85 @@ mod imp {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod imp {
+    use super::Signal;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenThread, ResumeThread, SuspendThread, TerminateProcess, PROCESS_TERMINATE,
+        THREAD_SUSPEND_RESUME,
+    };
+
+    struct Handle(HANDLE);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was returned by an Open*/Create* call.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    fn last_error() -> String {
+        std::io::Error::last_os_error().to_string()
+    }
+
+    pub fn signal(pid: i32, signal: Signal) -> Result<(), String> {
+        if signal == Signal::Kill {
+            // SAFETY: plain Win32 calls; handles are closed by `Handle`.
+            unsafe {
+                let process = OpenProcess(PROCESS_TERMINATE, 0, pid as u32);
+                if process.is_null() {
+                    return Err(last_error());
+                }
+                let process = Handle(process);
+                return if TerminateProcess(process.0, 1) != 0 {
+                    Ok(())
+                } else {
+                    Err(last_error())
+                };
+            }
+        }
+        // SAFETY: snapshot iteration per the ToolHelp documentation; every
+        // handle is wrapped so it is closed.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(last_error());
+            }
+            let snapshot = Handle(snapshot);
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut touched = 0;
+            let mut ok = Thread32First(snapshot.0, &mut entry) != 0;
+            while ok {
+                if entry.th32OwnerProcessID == pid as u32 {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        let thread = Handle(thread);
+                        let r = match signal {
+                            Signal::Stop => SuspendThread(thread.0),
+                            _ => ResumeThread(thread.0),
+                        };
+                        if r != u32::MAX {
+                            touched += 1;
+                        }
+                    }
+                }
+                ok = Thread32Next(snapshot.0, &mut entry) != 0;
+            }
+            if touched > 0 {
+                Ok(())
+            } else {
+                Err(format!("no threads of {pid} could be reached"))
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod imp {
     use super::Signal;
 

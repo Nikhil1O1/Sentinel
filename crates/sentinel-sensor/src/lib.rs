@@ -2,13 +2,16 @@
 //!
 //! macOS reads Apple's `eslogger` (Endpoint Security, notify-only). Linux uses
 //! `fanotify`, which can also refuse an open before it happens (see [`Gate`]).
-//! Windows (ETW) is not implemented yet. Recorded `eslogger` output can be
+//! Windows uses ETW (notify-only). Recorded `eslogger` output can be
 //! replayed on any OS, which is how tests and demos run.
 
 pub mod eslogger;
+#[cfg(windows)]
+mod etw;
 #[cfg(target_os = "linux")]
 mod fanotify;
 mod snapshot;
+mod winpath;
 
 use std::io::BufRead;
 
@@ -173,18 +176,27 @@ pub const GATE_SUPPORTED: bool = cfg!(target_os = "linux");
 /// The platform's live event source. Needs root (and Full Disk Access on
 /// macOS). `gate` is ignored where [`GATE_SUPPORTED`] is false.
 pub fn live_source(gate: Option<Gate>) -> Result<Box<dyn EventSource>, SensorError> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = gate;
-        return Ok(Box::new(eslogger::live::EsloggerSource::new(
-            "/usr/bin/eslogger",
-        )));
-    }
-    #[cfg(target_os = "linux")]
-    return Ok(Box::new(fanotify::FanotifySource::new(gate)));
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = gate;
-        return Err(SensorError::Unsupported("Live watching"));
-    }
+    platform_source(gate)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_source(_gate: Option<Gate>) -> Result<Box<dyn EventSource>, SensorError> {
+    Ok(Box::new(eslogger::live::EsloggerSource::new(
+        "/usr/bin/eslogger",
+    )))
+}
+
+#[cfg(target_os = "linux")]
+fn platform_source(gate: Option<Gate>) -> Result<Box<dyn EventSource>, SensorError> {
+    Ok(Box::new(fanotify::FanotifySource::new(gate)))
+}
+
+#[cfg(windows)]
+fn platform_source(_gate: Option<Gate>) -> Result<Box<dyn EventSource>, SensorError> {
+    Ok(Box::new(etw::EtwSource::new()))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn platform_source(_gate: Option<Gate>) -> Result<Box<dyn EventSource>, SensorError> {
+    Err(SensorError::Unsupported("Live watching"))
 }

@@ -235,7 +235,7 @@ fn watch(
     }
     let journal = Journal::open(&journal_path)
         .with_context(|| format!("opening {}", journal_path.display()))?;
-    let freeze = !no_freeze && cfg!(unix);
+    let freeze = !no_freeze && cfg!(any(unix, windows));
     let hub = Hub::new(engine, Some(journal), "live", freeze);
     hub.publish(&closed);
     // Only ask the OS to hold opens for us when a block rule needs it: every

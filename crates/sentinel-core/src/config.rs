@@ -158,6 +158,16 @@ fn default_protect() -> Vec<ProtectRule> {
             &[],
         ),
         protect(
+            "Windows credentials",
+            &[
+                "~/AppData/Roaming/Microsoft/Credentials/**",
+                "~/AppData/Local/Microsoft/Credentials/**",
+                "~/AppData/Roaming/Microsoft/Protect/**",
+                "~/AppData/Local/Microsoft/Vault/**",
+            ],
+            &[],
+        ),
+        protect(
             "System credentials",
             &[
                 "/etc/shadow",
@@ -182,6 +192,10 @@ fn default_protect() -> Vec<ProtectRule> {
                 "~/.config/BraveSoftware/**",
                 "~/.mozilla/**",
                 "~/snap/firefox/**",
+                "~/AppData/Local/Google/Chrome/User Data/**",
+                "~/AppData/Local/Microsoft/Edge/User Data/**",
+                "~/AppData/Local/BraveSoftware/**",
+                "~/AppData/Roaming/Mozilla/Firefox/**",
             ],
             &[],
         ),
@@ -215,6 +229,9 @@ fn default_ignore() -> Vec<String> {
         "/etc/resolv.conf",
         "/etc/host.conf",
         "~/.cache/**",
+        "?:/Windows/**",
+        "?:/ProgramData/Microsoft/**",
+        "~/AppData/Local/Microsoft/Windows/**",
         "/Applications/*.app/Contents/**",
         "/opt/homebrew/Cellar/**",
         "/opt/homebrew/lib/**",
@@ -279,7 +296,8 @@ impl Config {
     }
 
     pub fn compile(file: ConfigFile, home: &str) -> Result<Self, ConfigError> {
-        let home = home.trim_end_matches('/').to_string();
+        // Windows paths are handled with forward slashes throughout.
+        let home = home.replace('\\', "/").trim_end_matches('/').to_string();
         let (mut agents, mut protect, mut ignore) = if file.replace_defaults {
             (vec![], vec![], vec![])
         } else {
@@ -385,8 +403,14 @@ fn strictness(action: RuleAction) -> u8 {
     }
 }
 
+/// File name without directory or a Windows program extension, so `claude`
+/// matches `claude.exe` and `C:\\…\\codex.cmd`.
 fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    [".exe", ".cmd", ".bat", ".EXE", ".CMD", ".BAT"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .unwrap_or(name)
 }
 
 /// Compile patterns, expanding `~` and adding the `/private` spelling that
@@ -493,6 +517,25 @@ mod tests {
             .name,
             "Gemini CLI"
         );
+    }
+
+    #[test]
+    fn windows_paths_and_extensions() {
+        let c = Config::defaults(r"C:\Users\me").unwrap();
+        assert_eq!(
+            c.match_agent(r"C:\Users\me\.local\bin\claude.exe", &args(&["claude"]))
+                .unwrap()
+                .name,
+            "Claude Code"
+        );
+        assert_eq!(
+            c.protected("C:/Users/me/.ssh/id_ed25519").unwrap().rule,
+            "SSH keys"
+        );
+        assert!(c
+            .protected("C:/Users/me/AppData/Roaming/Microsoft/Credentials/ABC")
+            .is_some());
+        assert!(c.ignored("C:/Windows/System32/kernel32.dll"));
     }
 
     #[test]
