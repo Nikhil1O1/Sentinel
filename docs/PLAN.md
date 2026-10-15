@@ -17,8 +17,9 @@ refused outright where the operating system allows it.
 It runs on your machine only. Nothing is uploaded.
 
 ### Phases and where they stand
-1. **Watch and show (macOS).** Done. Background watcher, per-session folder
-   map, live feed, protected-item alerts, history kept across restarts.
+1. **Watch and show (macOS).** Done and checked on a real Mac under `sudo`.
+   Background watcher, per-session folder map, live feed, protected-item
+   alerts, history kept across restarts.
 2. **Pause.** Done. The AI tool is frozen when it touches a "pause" item and
    waits for you. Claude Code can also be stopped *before* the access through
    its hook system.
