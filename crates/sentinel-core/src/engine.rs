@@ -57,6 +57,9 @@ pub struct Session {
     pub paths: BTreeMap<String, PathStats>,
     /// New paths not stored because of [`PATHS_CAP`].
     pub dropped_paths: u64,
+    /// Sum of every stored path's counts, kept as they change so the session
+    /// list doesn't walk every path.
+    totals: BTreeMap<AccessKind, u64>,
     pub recent: VecDeque<Access>,
     pub alerts: Vec<Access>,
     /// Protected hits not stored because of [`ALERTS_CAP`].
@@ -74,6 +77,7 @@ impl Session {
             live: HashMap::new(),
             paths: BTreeMap::new(),
             dropped_paths: 0,
+            totals: BTreeMap::new(),
             recent: VecDeque::new(),
             alerts: Vec::new(),
             dropped_alerts: 0,
@@ -96,16 +100,10 @@ impl Session {
     }
 
     pub fn summary(&self) -> SessionSummary {
-        let mut totals = BTreeMap::new();
-        for stats in self.paths.values() {
-            for (kind, n) in &stats.counts {
-                *totals.entry(*kind).or_insert(0u64) += u64::from(*n);
-            }
-        }
         SessionSummary {
             info: self.info.clone(),
             paths: self.paths.len() as u64 + self.dropped_paths,
-            totals,
+            totals: self.totals.clone(),
             alerts: self.alerts.len() as u64 + self.dropped_alerts,
             processes: self.processes.len() as u64,
             live_processes: self.live.len() as u64,
@@ -639,8 +637,7 @@ fn record(s: &mut Session, a: &Access, config: &Config) {
         ),
         None => (a.protected.as_ref().map(|h| h.rule.clone()), None),
     };
-    if let Some(stats) = path_entry(s, &a.path, a.ts, from_rule.is_some()) {
-        *stats.counts.entry(a.kind).or_default() += 1;
+    if let Some(stats) = count(s, &a.path, a.kind, a.ts, from_rule.is_some()) {
         stats.first_ts = stats.first_ts.min(a.ts);
         stats.last_ts = stats.last_ts.max(a.ts);
         stats.is_dir |= a.is_dir;
@@ -653,8 +650,7 @@ fn record(s: &mut Session, a: &Access, config: &Config) {
         }
     }
     if let Some(to) = &a.to_path {
-        if let Some(stats) = path_entry(s, to, a.ts, to_rule.is_some()) {
-            *stats.counts.entry(AccessKind::Create).or_default() += 1;
+        if let Some(stats) = count(s, to, AccessKind::Create, a.ts, to_rule.is_some()) {
             stats.last_ts = stats.last_ts.max(a.ts);
             stats.is_dir |= a.is_dir;
             if stats.protected.is_none() {
@@ -675,11 +671,13 @@ fn record(s: &mut Session, a: &Access, config: &Config) {
     }
 }
 
-/// The stats entry for `path`, created if there's room. Protected paths are
-/// always kept: they're what the user most needs to see.
-fn path_entry<'a>(
+/// Count a `kind` access to `path` and return its stats entry, created if
+/// there's room. Protected paths are always kept: they're what the user most
+/// needs to see.
+fn count<'a>(
     s: &'a mut Session,
     path: &str,
+    kind: AccessKind,
     ts: i64,
     protected: bool,
 ) -> Option<&'a mut PathStats> {
@@ -687,15 +685,17 @@ fn path_entry<'a>(
         s.dropped_paths += 1;
         return None;
     }
-    Some(
-        s.paths
-            .entry(path.to_string())
-            .or_insert_with(|| PathStats {
-                first_ts: ts,
-                last_ts: ts,
-                ..Default::default()
-            }),
-    )
+    *s.totals.entry(kind).or_default() += 1;
+    let stats = s
+        .paths
+        .entry(path.to_string())
+        .or_insert_with(|| PathStats {
+            first_ts: ts,
+            last_ts: ts,
+            ..Default::default()
+        });
+    *stats.counts.entry(kind).or_default() += 1;
+    Some(stats)
 }
 
 /// Order processes so each parent comes before its children, whatever
@@ -1079,6 +1079,44 @@ mod tests {
             Some("Client work")
         );
         assert_eq!(s.alerts.len(), 1);
+    }
+
+    #[test]
+    fn running_totals_match_the_stored_paths() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        let mut ts = 2_000;
+        // Past the cap, so some new paths are counted as dropped.
+        for i in 0..PATHS_CAP + 10 {
+            ts += 1;
+            e.handle(&file(
+                ts,
+                100,
+                AccessKind::Read,
+                &format!("/Users/me/code/f{i}"),
+            ));
+        }
+        e.handle(&file(ts + 1, 100, AccessKind::Write, "/Users/me/code/f1"));
+        e.handle(&SensorEvent::File {
+            ts: ts + 2,
+            pid: 100,
+            ppid: 50,
+            executable: CLAUDE.into(),
+            kind: AccessKind::Rename,
+            path: "/Users/me/code/f2".into(),
+            to_path: Some("/Users/me/clients/acme/f2".into()),
+            is_dir: false,
+            refused: false,
+        });
+        let s = e.session(&id).unwrap();
+        let mut recount = BTreeMap::new();
+        for stats in s.paths.values() {
+            for (kind, n) in &stats.counts {
+                *recount.entry(*kind).or_insert(0u64) += u64::from(*n);
+            }
+        }
+        assert!(s.dropped_paths > 0);
+        assert_eq!(s.summary().totals, recount);
     }
 
     #[test]

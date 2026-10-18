@@ -295,14 +295,19 @@ async fn session(State(state): State<AppState>, Path(id): Path<SessionId>) -> Re
 }
 
 async fn alerts(State(state): State<AppState>) -> impl IntoResponse {
-    let engine = state.hub.engine();
-    let mut all: Vec<Access> = engine
-        .sessions()
-        .flat_map(|s| s.alerts.iter().cloned())
-        .collect();
-    all.sort_by_key(|a| std::cmp::Reverse(a.ts));
-    all.truncate(ALERTS_CAP);
-    Json(all)
+    // A session's alerts are kept in the order they happened, so only its
+    // newest ALERTS_CAP can make the cut, and only the ones that do are
+    // copied while the engine (which every gated open waits on) is locked.
+    let newest: Vec<Access> = {
+        let engine = state.hub.engine();
+        let mut candidates: Vec<&Access> = engine
+            .sessions()
+            .flat_map(|s| s.alerts.iter().rev().take(ALERTS_CAP))
+            .collect();
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.ts));
+        candidates.into_iter().take(ALERTS_CAP).cloned().collect()
+    };
+    Json(newest)
 }
 
 #[derive(Serialize)]
@@ -665,6 +670,51 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "409");
+    }
+
+    #[tokio::test]
+    async fn alerts_are_the_newest_across_sessions() {
+        use sentinel_model::AccessKind;
+        use sentinel_sensor::SensorEvent;
+
+        let (app, state) = app();
+        let mut ts = 1_000;
+        for pid in [100, 200] {
+            state.hub.handle(&SensorEvent::Exec {
+                ts,
+                pid,
+                ppid: 1,
+                executable: "/usr/local/bin/claude".into(),
+                args: vec!["claude".into()],
+                cwd: None,
+            });
+        }
+        // Interleaved hits from both sessions, more than the cap in all.
+        for i in 0..2 * ALERTS_CAP {
+            ts += 3_000;
+            state.hub.handle(&SensorEvent::File {
+                ts,
+                pid: if i % 2 == 0 { 100 } else { 200 },
+                ppid: 1,
+                executable: String::new(),
+                kind: AccessKind::Read,
+                path: format!("/Users/me/.aws/k{i}"),
+                to_path: None,
+                is_dir: false,
+                refused: false,
+            });
+        }
+        let res = app
+            .oneshot(get("/api/alerts", "127.0.0.1:7878", Some(&state.secret)))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let alerts: Vec<Access> = serde_json::from_slice(&body).unwrap();
+        let times: Vec<i64> = alerts.iter().map(|a| a.ts).collect();
+        let expected: Vec<i64> = (0..ALERTS_CAP as i64).map(|i| ts - i * 3_000).collect();
+        assert_eq!(times, expected);
     }
 
     #[tokio::test]
