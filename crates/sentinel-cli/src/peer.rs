@@ -10,6 +10,29 @@ pub fn peer_pid(peer: SocketAddr, server_port: u16) -> Option<i32> {
     imp::peer_pid(peer, server_port)
 }
 
+/// `pid` and its ancestors, nearest first, stopping before init. A program a
+/// watched session starts belongs to it even before its own start is seen.
+pub fn lineage(pid: i32) -> Vec<i32> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    let mut out = vec![pid];
+    for _ in 0..64 {
+        let current = Pid::from_u32(*out.last().unwrap_or(&pid) as u32);
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[current]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        match system.process(current).and_then(|p| p.parent()) {
+            Some(parent) if parent.as_u32() > 1 && !out.contains(&(parent.as_u32() as i32)) => {
+                out.push(parent.as_u32() as i32)
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::net::SocketAddr;

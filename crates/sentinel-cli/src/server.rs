@@ -355,16 +355,20 @@ async fn release(
 ) -> Response {
     if state.hub.freeze_enabled() {
         let port = state.port;
-        let pid = tokio::task::spawn_blocking(move || crate::peer::peer_pid(peer, port))
-            .await
-            .ok()
-            .flatten();
-        let refusal = match pid {
+        let lineage = tokio::task::spawn_blocking(move || {
+            crate::peer::peer_pid(peer, port).map(crate::peer::lineage)
+        })
+        .await
+        .ok()
+        .flatten();
+        let refusal = match lineage {
             None => Some("Sentinel couldn't tell which program sent this request"),
-            Some(pid) if state.hub.engine().session_of(pid).is_some() => {
-                Some("requests from a watched AI session can't resume or kill sessions")
+            Some(pids) => {
+                let engine = state.hub.engine();
+                pids.iter()
+                    .any(|&pid| engine.session_of(pid).is_some())
+                    .then_some("requests from a watched AI session can't resume or kill sessions")
             }
-            Some(_) => None,
         };
         if let Some(reason) = refusal {
             return (StatusCode::FORBIDDEN, reason).into_response();
@@ -604,6 +608,63 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         assert_eq!(paused_at(hub), None);
+    }
+
+    /// A program started by a watched session is refused even before its own
+    /// start has been seen: its parent is in the session.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_from_a_child_of_a_watched_session_is_refused() {
+        use sentinel_model::now_ms;
+        use sentinel_sensor::SensorEvent;
+
+        let listener = bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let engine = Engine::new(Config::defaults("/Users/me").unwrap());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state = AppState::new(Hub::new(engine, "test", true), port, rx);
+        tokio::spawn(serve(listener, state.clone()));
+        let url = format!(
+            "http://127.0.0.1:{port}/api/sessions/{}/resume",
+            uuid::Uuid::now_v7()
+        );
+        // The shell is the watched agent; curl is its child, which the sensor
+        // hasn't reported yet. `; true` keeps the shell from exec'ing curl.
+        let script = format!(
+            "sleep 1; curl -s -o /dev/null -w '%{{http_code}}' -X POST \
+             -b '{COOKIE}={}' '{url}'; true",
+            state.secret
+        );
+        let agent = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        state.hub.handle(&SensorEvent::Exec {
+            ts: now_ms(),
+            pid: agent.id() as i32,
+            ppid: std::process::id() as i32,
+            executable: "/usr/local/bin/claude".into(),
+            args: vec!["claude".into()],
+            cwd: None,
+        });
+        let out = tokio::task::spawn_blocking(move || agent.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "403");
+        // An unrelated program gets through (there's nothing to resume).
+        let secret = state.secret.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("curl")
+                .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", "POST"])
+                .args(["-b", &format!("{COOKIE}={secret}"), &url])
+                .output()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "409");
     }
 
     #[tokio::test]
