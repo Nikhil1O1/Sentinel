@@ -8,7 +8,7 @@ import { FolderMap } from "../components/FolderMap";
 import { KIND_META } from "../components/kinds";
 
 /** `onChanged` runs after a resume or kill, so the page shows the outcome without waiting for the live stream. */
-export function SessionView({ detail, home, status, now, onChanged }: { detail: SessionDetail; home: string | null; status: Status | null; now: number; onChanged: () => void }) {
+export function SessionView({ detail, home, status, offline, now, onChanged }: { detail: SessionDetail; home: string | null; status: Status | null; offline: boolean; now: number; onChanged: () => void }) {
   const s = detail.summary;
   const [tab, setTab] = useState<"map" | "processes">("map");
   const running = s.ended_at === null;
@@ -38,7 +38,7 @@ export function SessionView({ detail, home, status, now, onChanged }: { detail: 
           </div>
         </div>
 
-        {s.paused && <PausedBanner detail={detail} home={home} freezes={status?.freeze_enabled ?? false} onChanged={onChanged} />}
+        {s.paused && <PausedBanner detail={detail} home={home} freezes={status?.freeze_enabled ?? false} offline={offline} onChanged={onChanged} />}
 
         <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-5">
           <Stat label="Paths touched" value={n(s.paths)} />
@@ -75,7 +75,7 @@ export function SessionView({ detail, home, status, now, onChanged }: { detail: 
   );
 }
 
-function PausedBanner({ detail, home, freezes, onChanged }: { detail: SessionDetail; home: string | null; freezes: boolean; onChanged: () => void }) {
+function PausedBanner({ detail, home, freezes, offline, onChanged }: { detail: SessionDetail; home: string | null; freezes: boolean; offline: boolean; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const access = detail.summary.paused!;
@@ -105,10 +105,10 @@ function PausedBanner({ detail, home, freezes, onChanged }: { detail: SessionDet
         </div>
         {error && <div className="mt-1 text-[12px] text-rose-600">{error}</div>}
       </div>
-      <button disabled={busy} onClick={() => act("resume")} className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-white dark:text-zinc-900">
+      <button disabled={busy || offline} onClick={() => act("resume")} className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 font-medium text-white hover:bg-zinc-700 disabled:opacity-50 dark:bg-white dark:text-zinc-900">
         <Play className="size-3.5" /> Resume
       </button>
-      <button disabled={busy} onClick={() => act("kill")} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 px-3 py-1.5 font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950">
+      <button disabled={busy || offline} onClick={() => act("kill")} className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 px-3 py-1.5 font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-800 dark:text-rose-300 dark:hover:bg-rose-950">
         <Skull className="size-3.5" /> Stop it
       </button>
     </div>

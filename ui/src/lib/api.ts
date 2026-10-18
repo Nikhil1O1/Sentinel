@@ -104,10 +104,12 @@ export type LiveEvent =
   | { type: "sensor_status"; running: boolean; message: string | null };
 
 export class Unauthorized extends Error {}
+export class NotFound extends Error {}
 
 async function getJson<T>(path: string): Promise<T> {
   const res = await fetch(path, { credentials: "same-origin" });
   if (res.status === 401) throw new Unauthorized();
+  if (res.status === 404) throw new NotFound();
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return res.json() as Promise<T>;
 }

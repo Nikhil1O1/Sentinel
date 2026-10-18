@@ -1,17 +1,19 @@
 import { Bell, ScrollText, ShieldCheck } from "lucide-react";
 import type { SessionSummary, Status } from "../lib/api";
-import { ago, basename } from "../lib/format";
+import { ago, basename, n } from "../lib/format";
 import { AgentBadge } from "./AgentBadge";
 
 export type Route = { view: "session"; id: string } | { view: "alerts" } | { view: "rules" } | { view: "home" };
 
 export function Sidebar({
   status,
+  offline,
   sessions,
   route,
   alertCount,
 }: {
   status: Status | null;
+  offline: boolean;
   sessions: SessionSummary[];
   route: Route;
   alertCount: number;
@@ -26,7 +28,7 @@ export function Sidebar({
         </div>
         <div className="min-w-0">
           <div className="text-[14px] font-semibold tracking-tight">Sentinel</div>
-          <StatusLine status={status} />
+          <StatusLine status={status} offline={offline} />
         </div>
       </div>
 
@@ -43,7 +45,14 @@ export function Sidebar({
   );
 }
 
-function StatusLine({ status }: { status: Status | null }) {
+function StatusLine({ status, offline }: { status: Status | null; offline: boolean }) {
+  if (offline)
+    return (
+      <div className="flex items-center gap-1.5 text-[11px] text-rose-600 dark:text-rose-400">
+        <span className="inline-flex size-2 rounded-full bg-rose-500" />
+        Can't reach Sentinel
+      </div>
+    );
   if (!status) return <div className="text-[11px] text-zinc-500">Connecting…</div>;
   const label =
     status.mode === "live" ? (status.watching ? "Watching" : "Not watching") : status.mode === "demo" ? "Demo data" : status.mode === "replay" ? "Replay" : "History only";
@@ -55,6 +64,14 @@ function StatusLine({ status }: { status: Status | null }) {
         <span className={`relative inline-flex size-2 rounded-full ${tone}`} />
       </span>
       {label}
+      {status.unparsed > 0 && (
+        <span
+          className="text-amber-600 dark:text-amber-400"
+          title="Some events from the OS couldn't be read, so accesses may be missing. After an OS update this can mean its event format changed."
+        >
+          · {n(status.unparsed)} unreadable
+        </span>
+      )}
     </div>
   );
 }
