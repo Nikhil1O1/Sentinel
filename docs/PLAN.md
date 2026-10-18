@@ -94,9 +94,12 @@ foreign `Origin` are refused.
 (Claude Code `PreToolUse`, Gemini CLI `BeforeTool`, Cursor `beforeReadFile` /
 `beforeShellExecution`). It checks the paths a call names (file paths, path
 lists, glob patterns, words of shell commands, following `cd`) against the
-rules, also with symlinks resolved and wildcards expanded on disk: block rules deny; pause rules ask where the agent can ask (Claude Code,
-Cursor shell commands) and deny where it can't (Gemini CLI, Cursor file
-reads). Unreadable config or input never results in "allow".
+rules, also with symlinks resolved and wildcards expanded on disk: block
+rules deny; pause rules ask where the agent can ask (Claude Code, Cursor shell
+commands) and deny where it can't (Gemini CLI, Cursor file reads). Unreadable config or input never results in "allow". A call that may
+change Sentinel's config or an agent's hook settings (any tool but the
+read-only ones, shell commands included) asks first, or is denied where the
+agent can't ask, so an agent can't switch the checks off.
 
 ### Known gaps
 - Agents launched before Sentinel are detected but their earlier accesses are lost.

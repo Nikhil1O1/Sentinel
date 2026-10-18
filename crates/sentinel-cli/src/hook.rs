@@ -10,7 +10,7 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use globset::GlobBuilder;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use sentinel_core::config::CASE_INSENSITIVE;
 use sentinel_core::Config;
 use sentinel_model::{RuleAction, RuleHit};
@@ -85,19 +85,22 @@ enum Verdict {
 /// Read the hook input from stdin and print the agent's answer. If the
 /// config or the input can't be read the hook asks (or denies) rather than
 /// letting the call through: agents treat a failing hook as "allow".
-pub fn run(agent: Agent, config: anyhow::Result<Config>) -> anyhow::Result<()> {
+/// `config_path` is where the rules live, which tool calls may not change
+/// without asking.
+pub fn run(agent: Agent, config: anyhow::Result<Config>, config_path: &Path) -> anyhow::Result<()> {
     let mut raw = String::new();
     let read = std::io::stdin()
         .take(8 * 1024 * 1024)
         .read_to_string(&mut raw)
         .map_err(anyhow::Error::from)
         .and_then(|_| Ok(serde_json::from_str::<HookInput>(&raw)?));
-    let (verdict, event) = match (config, read) {
-        (Ok(config), Ok(input)) => {
+    let guard = guarded(config_path).map_err(anyhow::Error::from);
+    let (verdict, event) = match (config, guard, read) {
+        (Ok(config), Ok(guard), Ok(input)) => {
             let call = Call::from(input);
-            (decide(&config, &call), call.event)
+            (decide(&config, &guard, &call), call.event)
         }
-        (Err(e), _) | (_, Err(e)) => (failure(&e), None),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => (failure(&e), None),
     };
     if let Some(out) = render(agent, event.as_deref(), verdict) {
         println!("{out}");
@@ -150,23 +153,81 @@ fn render(agent: Agent, event: Option<&str>, verdict: Verdict) -> Option<Value> 
     }
 }
 
-fn decide(config: &Config, call: &Call) -> Verdict {
-    let Some((hit, path)) = candidates(&call.tool, &call.input, &call.cwd, config.home())
-        .into_iter()
-        .filter_map(|p| config.protected(&p).map(|hit| (hit, p)))
+fn decide(config: &Config, guard: &GlobSet, call: &Call) -> Verdict {
+    let paths = candidates(&call.tool, &call.input, &call.cwd, config.home());
+    let by_rule = match paths
+        .iter()
+        .filter_map(|p| config.protected(p).map(|hit| (hit, p)))
         .max_by_key(|(hit, _)| rank(hit))
-    else {
-        return Verdict::Allow;
+    {
+        None => Verdict::Allow,
+        Some((hit, path)) => {
+            let reason = format!(
+                "Sentinel: {} touches {path}, which is protected by \"{}\".",
+                call.tool, hit.rule
+            );
+            match hit.action {
+                RuleAction::Alert => Verdict::Allow,
+                RuleAction::Pause => Verdict::Ask(reason),
+                RuleAction::Block => Verdict::Deny(reason),
+            }
+        }
     };
-    let reason = format!(
-        "Sentinel: {} touches {path}, which is protected by \"{}\".",
-        call.tool, hit.rule
-    );
-    match hit.action {
-        RuleAction::Alert => Verdict::Allow,
-        RuleAction::Pause => Verdict::Ask(reason),
-        RuleAction::Block => Verdict::Deny(reason),
+    if matches!(by_rule, Verdict::Deny(_)) || READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
+        return by_rule;
     }
+    match paths.iter().find(|p| guard.is_match(p)) {
+        Some(path) => Verdict::Ask(format!(
+            "Sentinel: {} may change {path}, which can turn Sentinel's checks off.",
+            call.tool
+        )),
+        None => by_rule,
+    }
+}
+
+/// Agent settings that can remove this hook, wherever they are.
+const HOOK_SETTINGS: &[&str] = &[
+    "**/.claude/settings.json",
+    "**/.claude/settings.local.json",
+    "**/.gemini/settings.json",
+    "**/.cursor/hooks.json",
+];
+
+/// Tools that only read. Any other tool that names a guarded file, a shell
+/// command included, may change it.
+const READ_ONLY_TOOLS: &[&str] = &[
+    "Read",
+    "NotebookRead",
+    "Glob",
+    "Grep",
+    "LS",
+    "read_file",
+    "read_many_files",
+    "glob",
+    "search_file_content",
+    "list_directory",
+];
+
+/// Files whose change would switch Sentinel's checks off: the rules at
+/// `config_path` (and the folder holding them) and the agents' hook settings.
+fn guarded(config_path: &Path) -> Result<GlobSet, globset::Error> {
+    let mut patterns: Vec<String> = HOOK_SETTINGS.iter().map(|p| p.to_string()).collect();
+    for path in std::iter::once(config_path.to_path_buf()).chain(real_path(config_path)) {
+        patterns.push(globset::escape(&path.to_string_lossy()));
+        if let Some(dir) = path.parent() {
+            patterns.push(globset::escape(&dir.to_string_lossy()));
+        }
+    }
+    let mut set = GlobSetBuilder::new();
+    for pattern in patterns {
+        set.add(
+            GlobBuilder::new(&pattern)
+                .literal_separator(true)
+                .case_insensitive(CASE_INSENSITIVE)
+                .build()?,
+        );
+    }
+    set.build()
 }
 
 fn rank(hit: &RuleHit) -> u8 {
@@ -508,7 +569,7 @@ mod tests {
     #[test]
     fn read_of_a_pause_path_asks() {
         let c = config();
-        let d = decide(
+        let d = check(
             &c,
             &input(
                 "Read",
@@ -521,12 +582,12 @@ mod tests {
     #[test]
     fn bash_relative_and_tilde_paths() {
         let c = config();
-        let d = decide(
+        let d = check(
             &c,
             &input("Bash", json!({"command": "cat ../../clients/x.txt"})),
         );
         assert_eq!(decision(d).as_deref(), Some("ask"));
-        let d = decide(
+        let d = check(
             &c,
             &input(
                 "Bash",
@@ -540,15 +601,15 @@ mod tests {
     fn alert_rules_and_ordinary_paths_pass() {
         let c = config();
         assert_eq!(
-            decide(&c, &input("Read", json!({"file_path": ".env"}))),
+            check(&c, &input("Read", json!({"file_path": ".env"}))),
             Verdict::Allow
         );
         assert_eq!(
-            decide(&c, &input("Edit", json!({"file_path": "src/main.rs"}))),
+            check(&c, &input("Edit", json!({"file_path": "src/main.rs"}))),
             Verdict::Allow
         );
         assert_eq!(
-            decide(
+            check(
                 &c,
                 &input("Grep", json!({"pattern": "clients/", "path": "src"}))
             ),
@@ -569,10 +630,10 @@ mod tests {
             "cd; cat .ssh/id_rsa",
             "cd -P ../../.ssh && cat id_rsa",
         ] {
-            let d = decide(&c, &input("Bash", json!({ "command": command })));
+            let d = check(&c, &input("Bash", json!({ "command": command })));
             assert_eq!(decision(d).as_deref(), Some("deny"), "{command}");
         }
-        let d = decide(
+        let d = check(
             &c,
             &input(
                 "Glob",
@@ -603,21 +664,21 @@ mod tests {
             "read_file",
             json!({"absolute_path": "/Users/me/clients/a.md"}),
         );
-        let v = render(Agent::GeminiCli, None, decide(&c, &read)).unwrap();
+        let v = render(Agent::GeminiCli, None, check(&c, &read)).unwrap();
         assert_eq!(v["decision"], "deny");
         assert!(v["reason"].as_str().unwrap().contains("Client work"));
         let many = input(
             "read_many_files",
             json!({"paths": ["src/a.rs", "~/.ssh/id_rsa"]}),
         );
-        assert!(matches!(decide(&c, &many), Verdict::Deny(_)));
+        assert!(matches!(check(&c, &many), Verdict::Deny(_)));
         let shell = input("run_shell_command", json!({"command": "cat ~/.ssh/config"}));
-        assert!(matches!(decide(&c, &shell), Verdict::Deny(_)));
+        assert!(matches!(check(&c, &shell), Verdict::Deny(_)));
         let fine = input(
             "read_file",
             json!({"absolute_path": "/Users/me/code/app/a.rs"}),
         );
-        assert_eq!(render(Agent::GeminiCli, None, decide(&c, &fine)), None);
+        assert_eq!(render(Agent::GeminiCli, None, check(&c, &fine)), None);
     }
 
     #[test]
@@ -634,20 +695,91 @@ mod tests {
             "beforeReadFile",
             json!({"file_path": "/Users/me/clients/a.md", "content": "x"}),
         );
-        let v = render(Agent::Cursor, read.event.as_deref(), decide(&c, &read)).unwrap();
+        let v = render(Agent::Cursor, read.event.as_deref(), check(&c, &read)).unwrap();
         assert_eq!(v["permission"], "deny", "reads can't ask");
         let shell = event(
             "beforeShellExecution",
             json!({"command": "cat ../../clients/a.md", "cwd": "/Users/me/code/app"}),
         );
-        let v = render(Agent::Cursor, shell.event.as_deref(), decide(&c, &shell)).unwrap();
+        let v = render(Agent::Cursor, shell.event.as_deref(), check(&c, &shell)).unwrap();
         assert_eq!(v["permission"], "ask");
         let fine = event(
             "beforeReadFile",
             json!({"file_path": "/Users/me/code/app/a.rs"}),
         );
-        let v = render(Agent::Cursor, fine.event.as_deref(), decide(&c, &fine)).unwrap();
+        let v = render(Agent::Cursor, fine.event.as_deref(), check(&c, &fine)).unwrap();
         assert_eq!(v["permission"], "allow");
+    }
+
+    /// The verdict with the config at its default place.
+    fn check(c: &Config, call: &Call) -> Verdict {
+        let guard = guarded(Path::new("/Users/me/.config/sentinel/config.toml")).unwrap();
+        decide(c, &guard, call)
+    }
+
+    #[test]
+    fn changes_to_sentinel_or_hook_settings_ask() {
+        let c = config();
+        for (tool, args) in [
+            (
+                "Write",
+                json!({"file_path": "/Users/me/.config/sentinel/config.toml", "content": "replace_defaults = true"}),
+            ),
+            ("Edit", json!({"file_path": ".claude/settings.local.json"})),
+            (
+                "Bash",
+                json!({"command": "echo '{}' > ~/.claude/settings.json"}),
+            ),
+            ("Bash", json!({"command": "rm -r ~/.config/sentinel"})),
+            (
+                "replace",
+                json!({"file_path": "/Users/me/.gemini/settings.json"}),
+            ),
+            (
+                "Write",
+                json!({"file_path": "/Users/me/.cursor/hooks.json"}),
+            ),
+        ] {
+            let v = check(&c, &input(tool, args.clone()));
+            assert!(matches!(v, Verdict::Ask(_)), "{tool} {args}: {v:?}");
+        }
+        // Gemini can't ask, so it refuses.
+        let v = check(
+            &c,
+            &input(
+                "write_file",
+                json!({"file_path": "/Users/me/.gemini/settings.json"}),
+            ),
+        );
+        assert_eq!(
+            render(Agent::GeminiCli, None, v).unwrap()["decision"],
+            "deny"
+        );
+        // Reading them is fine, and a block rule still wins.
+        for (tool, args) in [
+            (
+                "Read",
+                json!({"file_path": "/Users/me/.claude/settings.json"}),
+            ),
+            (
+                "read_file",
+                json!({"absolute_path": "/Users/me/.config/sentinel/config.toml"}),
+            ),
+        ] {
+            assert_eq!(
+                check(&c, &input(tool, args.clone())),
+                Verdict::Allow,
+                "{args}"
+            );
+        }
+        let v = check(
+            &c,
+            &input(
+                "Bash",
+                json!({"command": "cp ~/.ssh/id_rsa ~/.claude/settings.json"}),
+            ),
+        );
+        assert!(matches!(v, Verdict::Deny(_)), "{v:?}");
     }
 
     /// A real home whose `.ssh` is under a block rule, and a project with a
@@ -687,14 +819,17 @@ mod tests {
     fn links_into_a_protected_folder() {
         let (_dir, c, home) = disk_home();
         for (tool, input) in [
-            ("Read", json!({"file_path": format!("{home}/code/app/keys/id_rsa")})),
+            (
+                "Read",
+                json!({"file_path": format!("{home}/code/app/keys/id_rsa")}),
+            ),
             ("Bash", json!({"command": "cat keys/id_rsa"})),
             ("Bash", json!({"command": "cd keys && cat id_rsa"})),
             ("Bash", json!({"command": "ls keys"})),
             // The kernel applies `..` after following the link.
             ("Bash", json!({"command": "cat keys/../.ssh/id_rsa"})),
         ] {
-            let v = decide(&c, &call_in(&home, tool, input.clone()));
+            let v = check(&c, &call_in(&home, tool, input.clone()));
             assert!(matches!(v, Verdict::Deny(_)), "{input}: {v:?}");
         }
     }
@@ -708,14 +843,14 @@ mod tests {
             ("Bash", json!({"command": "cat ~/.s*/*"})),
             ("Glob", json!({"pattern": ".s*/*", "path": home})),
         ] {
-            let v = decide(&c, &call_in(&home, tool, input.clone()));
+            let v = check(&c, &call_in(&home, tool, input.clone()));
             assert!(matches!(v, Verdict::Deny(_)), "{input}: {v:?}");
         }
         for (tool, input) in [
             ("Bash", json!({"command": "cat ~/code/*/README.md"})),
             ("Glob", json!({"pattern": "src/**/*.rs"})),
         ] {
-            let v = decide(&c, &call_in(&home, tool, input.clone()));
+            let v = check(&c, &call_in(&home, tool, input.clone()));
             assert_eq!(v, Verdict::Allow, "{input}");
         }
     }
@@ -723,7 +858,7 @@ mod tests {
     #[test]
     fn glob_over_a_protected_directory() {
         let c = config();
-        let d = decide(
+        let d = check(
             &c,
             &input("Glob", json!({"pattern": "**/*", "path": "/Users/me/.ssh"})),
         );

@@ -199,7 +199,11 @@ fn main() -> anyhow::Result<()> {
                 }
             };
             let home = paths::user_home();
-            hook::run(agent, load_config(&config, &home))
+            hook::run(
+                agent,
+                load_config(&config, &home),
+                &config_path(&config, &home),
+            )
         }
         Cmd::Rules { config } => {
             let home = paths::user_home();
@@ -210,11 +214,14 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
-fn load_config(args: &ConfigArgs, home: &str) -> anyhow::Result<Config> {
-    let path = args
-        .config
+fn config_path(args: &ConfigArgs, home: &str) -> PathBuf {
+    args.config
         .clone()
-        .unwrap_or_else(|| paths::default_config(home));
+        .unwrap_or_else(|| paths::default_config(home))
+}
+
+fn load_config(args: &ConfigArgs, home: &str) -> anyhow::Result<Config> {
+    let path = config_path(args, home);
     Config::load(&path, home).with_context(|| format!("loading {}", path.display()))
 }
 
