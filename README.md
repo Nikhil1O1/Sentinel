@@ -22,7 +22,7 @@ The UI is embedded in the `sentinel` binary.
 ```sh
 sentinel demo                 # made-up sessions, no root needed
 sudo sentinel watch           # live (macOS: give your terminal Full Disk Access)
-sentinel serve                # browse recorded history without watching
+sudo sentinel serve           # browse recorded history without watching
 sentinel replay capture.jsonl # load a recorded `eslogger --format json` capture
 sentinel rules                # print the rules in force
 ```

@@ -134,8 +134,20 @@ fn main() -> anyhow::Result<()> {
         } => {
             let home = paths::user_home();
             let mut engine = Engine::new(load_config(&config, &home)?);
+            let explicit = data_dir.is_some();
             let data_dir = data_dir.unwrap_or_else(|| paths::default_data_dir(&home));
-            restore(&mut engine, &data_dir.join("journal.jsonl"))?;
+            let journal_path = data_dir.join("journal.jsonl");
+            if !explicit {
+                let system = paths::system_data_dir();
+                if let Some(other) = paths::history_elsewhere(&journal_path, system.as_deref()) {
+                    anyhow::bail!(
+                        "the history `sudo sentinel watch` recorded is in {}, which only root \
+                         can read; run `sudo sentinel serve`",
+                        other.display()
+                    );
+                }
+            }
+            restore(&mut engine, &journal_path)?;
             engine.close_restored();
             run_server(Hub::new(engine, "journal", false), serve)
         }

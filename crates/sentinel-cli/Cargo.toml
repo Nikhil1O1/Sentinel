@@ -34,4 +34,5 @@ libc = "0.2"
 windows-sys = { version = "0.59", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
 
 [dev-dependencies]
+tempfile = "3.27.0"
 tower = { version = "0.5", features = ["util"] }
