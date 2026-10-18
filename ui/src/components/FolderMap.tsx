@@ -1,15 +1,41 @@
 import { ChevronRight, File, Folder, FolderOpen, Search, ShieldAlert } from "lucide-react";
-import { useMemo, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { KINDS, type PathEntry } from "../lib/api";
 import { tildify, time } from "../lib/format";
-import { buildTree, keep, type TreeFilter, type TreeNode } from "../lib/tree";
+import { buildTree, keep, visibleRows, windowOf, type Row, type TreeFilter } from "../lib/tree";
 import { KIND_META, KindChip } from "./kinds";
+
+/** Every row has this height, so only the rows in view need drawing. */
+const ROW_HEIGHT = 24;
 
 export function FolderMap({ paths, home }: { paths: PathEntry[]; home: string | null }) {
   const [filter, setFilter] = useState<TreeFilter>("all");
   const [query, setQuery] = useState("");
-  const tree = useMemo(() => buildTree(paths.filter((p) => keep(p, filter, query))), [paths, filter, query]);
-  const forceOpen = filter !== "all" || query !== "";
+  // Typing stays responsive while a big map filters behind it.
+  const deferredQuery = useDeferredValue(query);
+  // Folders the user opened (true) or closed (false), by path.
+  const [toggled, setToggled] = useState<Map<string, boolean>>(() => new Map());
+  const tree = useMemo(() => buildTree(paths.filter((p) => keep(p, filter, deferredQuery))), [paths, filter, deferredQuery]);
+  const filtering = filter !== "all" || deferredQuery !== "";
+  const rows = useMemo(() => visibleRows(tree, filtering, toggled), [tree, filtering, toggled]);
+  const toggle = useCallback((path: string, open: boolean) => setToggled((t) => new Map(t).set(path, open)), []);
+
+  const scroller = useRef<HTMLDivElement>(null);
+  const [view, setView] = useState({ top: 0, height: 800 });
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
+    const update = () => setView({ top: el.scrollTop, height: el.clientHeight });
+    update();
+    el.addEventListener("scroll", update, { passive: true });
+    const resize = new ResizeObserver(update);
+    resize.observe(el);
+    return () => {
+      el.removeEventListener("scroll", update);
+      resize.disconnect();
+    };
+  }, []);
+  const [start, end] = windowOf(rows.length, view.top, view.height, ROW_HEIGHT, 20);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -42,11 +68,17 @@ export function FolderMap({ paths, home }: { paths: PathEntry[]; home: string | 
         </label>
         <Legend />
       </div>
-      <div className="min-h-0 flex-1 overflow-auto px-2 py-2 font-mono text-[12px]">
+      <div ref={scroller} className="min-h-0 flex-1 overflow-auto px-2 py-2 font-mono text-[12px]">
         {tree.children.length === 0 && !tree.own ? (
           <div className="px-3 py-10 text-center font-sans text-zinc-400">Nothing matches.</div>
         ) : (
-          <Node node={tree} depth={0} home={home} forceOpen={forceOpen} isRoot />
+          <div style={{ height: rows.length * ROW_HEIGHT }}>
+            <div style={{ transform: `translateY(${start * ROW_HEIGHT}px)` }}>
+              {rows.slice(start, end).map((row, i) => (
+                <TreeRow key={row.node.path} row={row} isRoot={start + i === 0} home={home} onToggle={toggle} />
+              ))}
+            </div>
+          </div>
         )}
       </div>
     </div>
@@ -66,52 +98,57 @@ function Legend() {
   );
 }
 
-function Node({ node, depth, home, forceOpen, isRoot }: { node: TreeNode; depth: number; home: string | null; forceOpen: boolean; isRoot?: boolean }) {
+const TreeRow = memo(function TreeRow({
+  row: { node, depth, expanded },
+  isRoot,
+  home,
+  onToggle,
+}: {
+  row: Row;
+  isRoot: boolean;
+  home: string | null;
+  onToggle: (path: string, open: boolean) => void;
+}) {
   const isFolder = node.children.length > 0 || node.own?.is_dir === true;
-  const [open, setOpen] = useState(depth < 3 || node.protected.size > 0);
-  const expanded = open || forceOpen;
   const hot = node.protected.size > 0;
   const name = isRoot ? tildify(node.name || "/", home) : node.name;
 
   return (
-    <div>
-      <div
-        className={`group flex items-center gap-1.5 rounded-md py-[3px] pr-2 ${hot ? "bg-rose-50/70 dark:bg-rose-950/30" : "hover:bg-zinc-100 dark:hover:bg-zinc-800/60"}`}
-        style={{ paddingLeft: depth * 16 + 6 }}
-        title={tildify(node.path, home) + (node.own ? ` · last ${time(node.own.last_ts)}` + (node.own.processes.length ? ` · by ${node.own.processes.join(", ")}` : "") : "")}
-      >
-        {isFolder && node.children.length > 0 ? (
-          <button onClick={() => setOpen(!expanded)} className="grid size-4 place-items-center text-zinc-400">
-            <ChevronRight className={`size-3.5 transition-transform ${expanded ? "rotate-90" : ""}`} />
-          </button>
+    <div
+      className={`group flex h-6 items-center gap-1.5 rounded-md pr-2 ${hot ? "bg-rose-50/70 dark:bg-rose-950/30" : "hover:bg-zinc-100 dark:hover:bg-zinc-800/60"}`}
+      style={{ paddingLeft: depth * 16 + 6 }}
+      title={tildify(node.path, home) + (node.own ? ` · last ${time(node.own.last_ts)}` + (node.own.processes.length ? ` · by ${node.own.processes.join(", ")}` : "") : "")}
+    >
+      {isFolder && node.children.length > 0 ? (
+        <button onClick={() => onToggle(node.path, !expanded)} className="grid size-4 place-items-center text-zinc-400">
+          <ChevronRight className={`size-3.5 transition-transform ${expanded ? "rotate-90" : ""}`} />
+        </button>
+      ) : (
+        <span className="size-4" />
+      )}
+      {isFolder ? (
+        expanded && node.children.length > 0 ? (
+          <FolderOpen className={`size-4 shrink-0 ${hot ? "text-rose-500" : "text-sky-500"}`} />
         ) : (
-          <span className="size-4" />
-        )}
-        {isFolder ? (
-          expanded && node.children.length > 0 ? (
-            <FolderOpen className={`size-4 shrink-0 ${hot ? "text-rose-500" : "text-sky-500"}`} />
-          ) : (
-            <Folder className={`size-4 shrink-0 ${hot ? "text-rose-500" : "text-sky-500"}`} />
-          )
-        ) : (
-          <File className={`size-4 shrink-0 ${hot ? "text-rose-500" : "text-zinc-400"}`} />
-        )}
-        <span className={`truncate ${hot ? "font-semibold text-rose-700 dark:text-rose-300" : ""} ${isFolder ? "" : "text-zinc-700 dark:text-zinc-300"}`}>{name}</span>
-        {node.own?.protected && (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-rose-600 px-1.5 py-px font-sans text-[10px] font-semibold text-white">
-            <ShieldAlert className="size-3" />
-            {node.own.protected}
-          </span>
-        )}
-        {node.own?.refused && <span className="shrink-0 rounded-md bg-zinc-900 px-1.5 py-px font-sans text-[10px] font-semibold text-white dark:bg-white dark:text-zinc-900">refused</span>}
-        {isFolder && node.files > 0 && <span className="shrink-0 font-sans text-[11px] text-zinc-400">{node.files} files</span>}
-        <span className="ml-auto flex shrink-0 gap-1 pl-3 font-sans">
-          {KINDS.filter((k) => (isFolder && node.children.length > 0 ? node.counts[k] : node.own?.counts[k])).map((k) => (
-            <KindChip key={k} kind={k} count={(isFolder && node.children.length > 0 ? node.counts[k] : node.own?.counts[k]) ?? 0} />
-          ))}
+          <Folder className={`size-4 shrink-0 ${hot ? "text-rose-500" : "text-sky-500"}`} />
+        )
+      ) : (
+        <File className={`size-4 shrink-0 ${hot ? "text-rose-500" : "text-zinc-400"}`} />
+      )}
+      <span className={`truncate ${hot ? "font-semibold text-rose-700 dark:text-rose-300" : ""} ${isFolder ? "" : "text-zinc-700 dark:text-zinc-300"}`}>{name}</span>
+      {node.own?.protected && (
+        <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-rose-600 px-1.5 py-px font-sans text-[10px] font-semibold text-white">
+          <ShieldAlert className="size-3" />
+          {node.own.protected}
         </span>
-      </div>
-      {expanded && node.children.map((c) => <Node key={c.path} node={c} depth={depth + 1} home={home} forceOpen={forceOpen} />)}
+      )}
+      {node.own?.refused && <span className="shrink-0 rounded-md bg-zinc-900 px-1.5 py-px font-sans text-[10px] font-semibold text-white dark:bg-white dark:text-zinc-900">refused</span>}
+      {isFolder && node.files > 0 && <span className="shrink-0 font-sans text-[11px] text-zinc-400">{node.files} files</span>}
+      <span className="ml-auto flex shrink-0 gap-1 pl-3 font-sans">
+        {KINDS.filter((k) => (isFolder && node.children.length > 0 ? node.counts[k] : node.own?.counts[k])).map((k) => (
+          <KindChip key={k} kind={k} count={(isFolder && node.children.length > 0 ? node.counts[k] : node.own?.counts[k]) ?? 0} />
+        ))}
+      </span>
     </div>
   );
-}
+});

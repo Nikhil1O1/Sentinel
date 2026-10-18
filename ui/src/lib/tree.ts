@@ -97,3 +97,33 @@ function compress(node: TreeNode): TreeNode {
   }
   return node;
 }
+
+/** One line of the folder map. */
+export interface Row {
+  node: TreeNode;
+  depth: number;
+  expanded: boolean;
+}
+
+/**
+ * The rows on show, top to bottom: an open folder is followed by its children.
+ * Folders start open near the top, when they hold something protected, and
+ * while filtering; `toggled` holds the ones the user opened or closed.
+ */
+export function visibleRows(root: TreeNode, filtering: boolean, toggled: Map<string, boolean>): Row[] {
+  const rows: Row[] = [];
+  const visit = (node: TreeNode, depth: number) => {
+    const expanded = node.children.length > 0 && (toggled.get(node.path) ?? (filtering || depth < 3 || node.protected.size > 0));
+    rows.push({ node, depth, expanded });
+    if (expanded) for (const child of node.children) visit(child, depth + 1);
+  };
+  visit(root, 0);
+  return rows;
+}
+
+/** The [start, end) slice of `count` rows that a viewport shows, with `overscan` more either side. */
+export function windowOf(count: number, scrollTop: number, height: number, rowHeight: number, overscan: number): [number, number] {
+  const start = Math.min(count, Math.max(0, Math.floor(scrollTop / rowHeight) - overscan));
+  const end = Math.min(count, Math.ceil((scrollTop + height) / rowHeight) + overscan);
+  return [start, Math.max(start, end)];
+}
