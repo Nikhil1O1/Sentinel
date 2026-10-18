@@ -461,12 +461,15 @@ fn expand(pattern: &str, home: &str) -> Vec<String> {
             out.push(format!("/private{pattern}"));
         }
     }
-    // `dir/**` should also match `dir` itself, so listing the directory counts.
-    if let Some(dir) = out[0].strip_suffix("/**") {
-        if !dir.is_empty() && !dir.ends_with("**") {
-            out.push(dir.to_string());
-        }
-    }
+    // `dir/**` should also match `dir` itself, so listing the directory counts,
+    // in each spelling.
+    let dirs: Vec<String> = out
+        .iter()
+        .filter_map(|p| p.strip_suffix("/**"))
+        .filter(|dir| !dir.is_empty() && !dir.ends_with("**"))
+        .map(String::from)
+        .collect();
+    out.extend(dirs);
     out
 }
 
@@ -589,6 +592,15 @@ mod tests {
             Some("Private keys")
         );
         assert_eq!(rule("/var/root/.ssh/config"), None);
+    }
+
+    #[test]
+    fn listing_a_protected_folder_by_its_private_name() {
+        let c = config();
+        // macOS reports /etc as /private/etc; `dir/**` also covers `dir`.
+        assert!(c.protected("/etc/sudoers.d").is_some());
+        assert!(c.protected("/private/etc/sudoers.d").is_some());
+        assert!(c.protected("/private/etc/sudoers.d/admins").is_some());
     }
 
     #[test]
