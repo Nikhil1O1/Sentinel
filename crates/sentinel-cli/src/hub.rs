@@ -224,9 +224,25 @@ impl Hub {
         }
     }
 
-    fn freeze(&self, engine: &mut Engine, request: FreezeRequest) -> LiveEvent {
+    fn freeze(&self, engine: &mut Engine, mut request: FreezeRequest) -> LiveEvent {
         let result = if self.freeze_enabled {
-            self.stop(request.session_id, &request.pids)
+            // Freeze only processes still the ones recorded: a pid that
+            // exited unnoticed may now belong to something else.
+            if let Some(s) = engine.session(&request.session_id) {
+                let started: HashMap<i32, i64> = s
+                    .live_processes()
+                    .into_iter()
+                    .map(|p| (p.pid, p.started_at))
+                    .collect();
+                request
+                    .pids
+                    .retain(|pid| started.get(pid).is_none_or(|&t| same_process(*pid, t)));
+            }
+            if request.pids.is_empty() {
+                Err("none of its processes are still running".to_string())
+            } else {
+                self.stop(request.session_id, &request.pids)
+            }
         } else {
             Ok(())
         };
@@ -439,9 +455,11 @@ mod tests {
         )
     }
 
+    /// Sensors stamp events with the wall clock, which freezing checks
+    /// against each process's real start time.
     fn exec(pid: i32, ppid: i32, exe: &str) -> SensorEvent {
         SensorEvent::Exec {
-            ts: 1,
+            ts: now_ms(),
             pid,
             ppid,
             executable: exe.into(),
@@ -464,7 +482,7 @@ mod tests {
         let h = hub(true);
         h.handle(&exec(a, 1, "/usr/local/bin/claude"));
         h.handle(&SensorEvent::File {
-            ts: 2,
+            ts: now_ms(),
             pid: a,
             ppid: 1,
             executable: String::new(),
@@ -478,7 +496,7 @@ mod tests {
         assert!(h.engine().session(&id).unwrap().paused.is_some());
         // A child reported after the freeze is stopped too.
         h.handle(&SensorEvent::Fork {
-            ts: 3,
+            ts: now_ms(),
             parent: a,
             child: c,
         });
@@ -490,6 +508,73 @@ mod tests {
             p.kill().unwrap();
             p.wait().unwrap();
         }
+    }
+
+    /// Whether the child `pid` is stopped, waiting up to `wait`.
+    fn stopped_within(pid: i32, wait: Duration) -> bool {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            let mut status = 0;
+            // SAFETY: plain syscall on our own child.
+            let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+            if r == pid && libc::WIFSTOPPED(status) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn freeze_skips_a_pid_now_owned_by_another_program() {
+        let mut agent = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let (a, o) = (agent.id() as i32, other.id() as i32);
+        let h = hub(true);
+        let now = now_ms();
+        h.handle(&SensorEvent::Exec {
+            ts: now,
+            pid: a,
+            ppid: 1,
+            executable: "/usr/local/bin/claude".into(),
+            args: vec!["claude".into()],
+            cwd: None,
+        });
+        // The agent forked `o` an hour ago; that child's exit was missed and
+        // the pid now belongs to a program that started just now.
+        h.handle(&SensorEvent::Fork {
+            ts: now - 3_600_000,
+            parent: a,
+            child: o,
+        });
+        h.handle(&SensorEvent::File {
+            ts: now,
+            pid: a,
+            ppid: 1,
+            executable: String::new(),
+            kind: AccessKind::Read,
+            path: "/clients/x".into(),
+            to_path: None,
+            is_dir: false,
+            refused: false,
+        });
+        assert!(stopped_within(a, Duration::from_secs(2)), "the agent is frozen");
+        let other_stopped = stopped_within(o, Duration::from_millis(300));
+        let id = h.engine().sessions().next().unwrap().info.id;
+        h.release(&id, false).unwrap();
+        for p in [&mut agent, &mut other] {
+            p.kill().unwrap();
+            p.wait().unwrap();
+        }
+        assert!(!other_stopped, "an unrelated program was frozen");
     }
 
     #[test]
