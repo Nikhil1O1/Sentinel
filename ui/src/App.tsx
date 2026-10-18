@@ -1,5 +1,6 @@
 import { KeyRound, ShieldCheck } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { coalesce } from "./lib/coalesce";
 import { api, Unauthorized, type Access, type LiveEvent, type Rules, type SessionDetail, type SessionSummary, type Status } from "./lib/api";
 import { Sidebar, type Route } from "./components/Sidebar";
 import { SessionView } from "./views/SessionView";
@@ -82,20 +83,17 @@ export default function App() {
     }
   }, [route, sessions]);
 
-  // Live updates: coalesce bursts into one refetch.
+  // Live updates: coalesce bursts into one refetch, at least once a second or
+  // so while an agent keeps busy.
   useEffect(() => {
     if (locked) return;
-    let listTimer: number | undefined;
-    let detailTimer: number | undefined;
+    const list = coalesce(refreshList, 400, 1500);
+    const detail = coalesce(refreshDetail, 250, 1000);
     const source = new EventSource("/api/live");
     const schedule = (sessionId: string | null) => {
-      clearTimeout(listTimer);
-      listTimer = window.setTimeout(refreshList, 400);
+      list.schedule();
       const r = routeRef.current;
-      if (r.view === "session" && (sessionId === null || sessionId === r.id)) {
-        clearTimeout(detailTimer);
-        detailTimer = window.setTimeout(refreshDetail, 250);
-      }
+      if (r.view === "session" && (sessionId === null || sessionId === r.id)) detail.schedule();
     };
     source.onmessage = (m) => {
       const event = JSON.parse(m.data) as LiveEvent;
@@ -109,8 +107,8 @@ export default function App() {
     source.onerror = () => schedule(null);
     return () => {
       source.close();
-      clearTimeout(listTimer);
-      clearTimeout(detailTimer);
+      list.cancel();
+      detail.cancel();
     };
   }, [locked, refreshList, refreshDetail]);
 
