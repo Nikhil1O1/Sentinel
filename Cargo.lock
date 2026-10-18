@@ -957,6 +957,7 @@ dependencies = [
  "clap",
  "futures-util",
  "getrandom 0.3.4",
+ "globset",
  "libc",
  "mime_guess",
  "rust-embed",

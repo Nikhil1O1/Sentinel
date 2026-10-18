@@ -438,7 +438,7 @@ fn glob_set(rule: &str, patterns: &[impl AsRef<str>], home: &str) -> Result<Glob
 
 /// Windows and macOS file systems are case-insensitive by default, so
 /// `~/.SSH/ID_RSA` must not slip past a rule for `~/.ssh/**`.
-const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
+pub const CASE_INSENSITIVE: bool = cfg!(any(windows, target_os = "macos"));
 
 fn compile_glob(pattern: &str) -> Result<Glob, globset::Error> {
     GlobBuilder::new(pattern)

@@ -94,7 +94,7 @@ foreign `Origin` are refused.
 (Claude Code `PreToolUse`, Gemini CLI `BeforeTool`, Cursor `beforeReadFile` /
 `beforeShellExecution`). It checks the paths a call names (file paths, path
 lists, glob patterns, words of shell commands, following `cd`) against the
-rules: block rules deny; pause rules ask where the agent can ask (Claude Code,
+rules, also with symlinks resolved and wildcards expanded on disk: block rules deny; pause rules ask where the agent can ask (Claude Code,
 Cursor shell commands) and deny where it can't (Gemini CLI, Cursor file
 reads). Unreadable config or input never results in "allow".
 

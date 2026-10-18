@@ -10,6 +10,8 @@
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use globset::GlobBuilder;
+use sentinel_core::config::CASE_INSENSITIVE;
 use sentinel_core::Config;
 use sentinel_model::{RuleAction, RuleHit};
 use serde::Deserialize;
@@ -214,7 +216,7 @@ fn candidates(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<String> {
             }
             _ => s,
         };
-        out.push(resolve(&joined, cwd, home));
+        out.extend(spellings(&joined, cwd, home));
     }
     if let Some(command) = input.get("command").and_then(Value::as_str) {
         // Follow `cd` so later relative paths resolve where the shell would.
@@ -230,14 +232,14 @@ fn candidates(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<String> {
             } else if after_cd {
                 // `cd -P dir`, `cd -- dir`: options come before the target.
                 if !word.starts_with('-') {
+                    out.extend(spellings(&word, &dir, home));
                     dir = resolve(&word, &dir, home);
-                    out.push(dir.clone());
                     after_cd = false;
                 }
             } else if word == "cd" || word == "pushd" {
                 after_cd = true;
             } else if !word.starts_with('-') {
-                out.push(resolve(&word, &dir, home));
+                out.extend(spellings(&word, &dir, home));
             }
         }
         if after_cd {
@@ -291,17 +293,21 @@ fn shell_words(command: &str) -> Vec<String> {
     words
 }
 
-/// Absolute, `~`-expanded, lexically normalized path.
-fn resolve(path: &str, cwd: &str, home: &str) -> String {
-    let p = if path == "~" {
+/// Absolute and `~`-expanded, with any `.` and `..` still in it.
+fn absolute(path: &str, cwd: &str, home: &str) -> PathBuf {
+    if path == "~" {
         PathBuf::from(home)
     } else if let Some(rest) = path.strip_prefix("~/") {
         Path::new(home).join(rest)
     } else {
         Path::new(cwd).join(path)
-    };
+    }
+}
+
+/// `.` and `..` applied by name, without looking at the disk.
+fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
-    for c in p.components() {
+    for c in path.components() {
         match c {
             Component::ParentDir => {
                 out.pop();
@@ -310,7 +316,102 @@ fn resolve(path: &str, cwd: &str, home: &str) -> String {
             other => out.push(other),
         }
     }
-    out.to_string_lossy().into_owned()
+    out
+}
+
+/// Absolute, `~`-expanded, lexically normalized path.
+fn resolve(path: &str, cwd: &str, home: &str) -> String {
+    lexical(&absolute(path, cwd, home))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Every form of a path the rules should see: as written, with its
+/// wildcards expanded on disk, and with symlinks resolved.
+fn spellings(path: &str, cwd: &str, home: &str) -> Vec<String> {
+    let raw = absolute(path, cwd, home);
+    let written = lexical(&raw);
+    let expanded = expand_glob(&written);
+    let real = std::iter::once(&raw)
+        .chain(&expanded)
+        .filter_map(|p| real_path(p));
+    let mut out: Vec<String> = std::iter::once(written.clone())
+        .chain(expanded.iter().cloned())
+        .chain(real)
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// `path` with symlinks resolved as far as it exists on disk, `..` applied
+/// after each link as the kernel does: a link inside a project can point
+/// into a protected folder.
+fn real_path(path: &Path) -> Option<PathBuf> {
+    let parts: Vec<Component> = path.components().collect();
+    (1..=parts.len()).rev().find_map(|n| {
+        let real = std::fs::canonicalize(parts[..n].iter().collect::<PathBuf>()).ok()?;
+        Some(lexical(&real.join(parts[n..].iter().collect::<PathBuf>())))
+    })
+}
+
+/// Most paths one wildcard path is expanded to.
+const GLOB_LIMIT: usize = 1024;
+
+/// The paths a wildcard path (`~/.ss?/id_rsa`, `~/.{ssh,x}/*`) names on disk,
+/// so a pattern can't hide a protected path. A part that matches nothing is
+/// kept as written, as the shell does; so are `**` and what follows it.
+fn expand_glob(path: &Path) -> Vec<PathBuf> {
+    let is_glob = |s: &str| s.contains(['*', '?', '[', '{']);
+    if !is_glob(&path.to_string_lossy()) {
+        return Vec::new();
+    }
+    let mut found = vec![PathBuf::new()];
+    let mut parts = path.components();
+    while let Some(part) = parts.next() {
+        let name = part.as_os_str().to_string_lossy();
+        if name == "**" {
+            let rest: PathBuf = std::iter::once(part).chain(parts.by_ref()).collect();
+            found.iter_mut().for_each(|p| p.push(&rest));
+            break;
+        }
+        let matcher = is_glob(&name)
+            .then(|| {
+                GlobBuilder::new(&name)
+                    .case_insensitive(CASE_INSENSITIVE)
+                    .build()
+                    .ok()
+            })
+            .flatten()
+            .map(|g| g.compile_matcher());
+        let Some(matcher) = matcher else {
+            found.iter_mut().for_each(|p| p.push(part));
+            continue;
+        };
+        let mut next = Vec::new();
+        for dir in &found {
+            let before = next.len();
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                next.extend(
+                    entries
+                        .flatten()
+                        .map(|e| e.file_name())
+                        .filter(|n| matcher.is_match(n))
+                        .map(|n| dir.join(n)),
+                );
+            }
+            if next.len() == before {
+                next.push(dir.join(part));
+            }
+            if next.len() >= GLOB_LIMIT {
+                break;
+            }
+        }
+        next.truncate(GLOB_LIMIT);
+        found = next;
+    }
+    found
 }
 
 /// How to install the hook for each agent.
@@ -547,6 +648,76 @@ mod tests {
         );
         let v = render(Agent::Cursor, fine.event.as_deref(), decide(&c, &fine)).unwrap();
         assert_eq!(v["permission"], "allow");
+    }
+
+    /// A real home whose `.ssh` is under a block rule, and a project with a
+    /// `keys` link into it.
+    fn disk_home() -> (tempfile::TempDir, Config, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/id_rsa"), "k").unwrap();
+        std::fs::create_dir_all(home.join("code/app/src")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join("code/app/keys")).unwrap();
+        let home = home.to_string_lossy().into_owned();
+        let file = ConfigFile {
+            protect: vec![ProtectRule {
+                name: "Keys".into(),
+                paths: vec!["~/.ssh/**".into()],
+                except: vec![],
+                action: RuleAction::Block,
+            }],
+            ..Default::default()
+        };
+        (dir, Config::compile(file, &home).unwrap(), home)
+    }
+
+    fn call_in(home: &str, tool: &str, tool_input: Value) -> Call {
+        Call::from(HookInput {
+            cwd: Some(format!("{home}/code/app")),
+            tool_name: tool.into(),
+            tool_input,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_into_a_protected_folder() {
+        let (_dir, c, home) = disk_home();
+        for (tool, input) in [
+            ("Read", json!({"file_path": format!("{home}/code/app/keys/id_rsa")})),
+            ("Bash", json!({"command": "cat keys/id_rsa"})),
+            ("Bash", json!({"command": "cd keys && cat id_rsa"})),
+            ("Bash", json!({"command": "ls keys"})),
+            // The kernel applies `..` after following the link.
+            ("Bash", json!({"command": "cat keys/../.ssh/id_rsa"})),
+        ] {
+            let v = decide(&c, &call_in(&home, tool, input.clone()));
+            assert!(matches!(v, Verdict::Deny(_)), "{input}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn wildcards_that_reach_a_protected_folder() {
+        let (_dir, c, home) = disk_home();
+        for (tool, input) in [
+            ("Bash", json!({"command": "cat ~/.ss?/id_rsa"})),
+            ("Bash", json!({"command": "cat ~/.{ssh,x}/id_rsa"})),
+            ("Bash", json!({"command": "cat ~/.s*/*"})),
+            ("Glob", json!({"pattern": ".s*/*", "path": home})),
+        ] {
+            let v = decide(&c, &call_in(&home, tool, input.clone()));
+            assert!(matches!(v, Verdict::Deny(_)), "{input}: {v:?}");
+        }
+        for (tool, input) in [
+            ("Bash", json!({"command": "cat ~/code/*/README.md"})),
+            ("Glob", json!({"pattern": "src/**/*.rs"})),
+        ] {
+            let v = decide(&c, &call_in(&home, tool, input.clone()));
+            assert_eq!(v, Verdict::Allow, "{input}");
+        }
     }
 
     #[test]
