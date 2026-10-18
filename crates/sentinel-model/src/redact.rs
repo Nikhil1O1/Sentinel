@@ -19,6 +19,8 @@ const SENSITIVE_SEGMENTS: &[&str] = &[
     "secret",
     "password",
     "passwd",
+    "pass",
+    "passphrase",
     "auth",
     "authorization",
     "credential",
@@ -221,15 +223,45 @@ fn is_sensitive_env(name: &str) -> bool {
         || name.to_ascii_uppercase().ends_with("_PWD")
 }
 
+/// Flags whose value is `user:password` (curl's `-u`, `--proxy-user`).
+fn is_userinfo_flag(flag: &str) -> bool {
+    matches!(flag, "-u" | "--user" | "-U" | "--proxy-user")
+}
+
+/// Mask the password in a `user:password` value; a bare user is kept.
+fn mask_userinfo(value: &str) -> String {
+    match value.split_once(':') {
+        Some((user, _)) => format!("{user}:{MASK}"),
+        None => value.to_string(),
+    }
+}
+
+/// Words of `s` split on runs of whitespace, each with the run that follows
+/// it, so the text can be put back together with its newlines and tabs.
+fn words_with_gaps(s: &str) -> Vec<(&str, &str)> {
+    let mut parts = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        let (word, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+        let (gap, next) =
+            after.split_at(after.find(|c: char| !c.is_whitespace()).unwrap_or(after.len()));
+        parts.push((word, gap));
+        rest = next;
+    }
+    parts
+}
+
 /// Redact a whole shell command passed as one argument (`bash -c "…"`), word
 /// by word: flags, `Authorization: Bearer …` headers, env assignments, URLs.
 fn redact_shell(command: &str) -> String {
+    let parts = words_with_gaps(command);
     let mut out = Vec::new();
     let mut mask_next = false;
+    let mut userinfo_next = false;
     // Inside a quoted value being masked: mask every word until the quote
     // closes (`--password "two words"`).
     let mut masking_until: Option<char> = None;
-    for word in command.split(' ') {
+    for &(word, _) in &parts {
         if let Some(q) = masking_until {
             if word.contains(q) {
                 masking_until = None;
@@ -247,7 +279,9 @@ fn redact_shell(command: &str) -> String {
                 continue;
             }
         };
-        let redacted = if mask_next {
+        let redacted = if std::mem::take(&mut userinfo_next) {
+            mask_userinfo(core)
+        } else if mask_next {
             // Keep a scheme name readable and mask what follows it.
             mask_next = AUTH_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(core));
             // A quote opened here and not closed: the value goes on.
@@ -276,15 +310,24 @@ fn redact_shell(command: &str) -> String {
                     mask_next = true;
                     core.to_string()
                 }
+                (false, Some(value)) if is_userinfo_flag(flag) => {
+                    format!("{flag}={}", mask_userinfo(value))
+                }
                 (false, Some(value)) => format!("{flag}={}", redact_value(value)),
-                (false, None) => core.to_string(),
+                (false, None) => {
+                    userinfo_next = is_userinfo_flag(flag);
+                    core.to_string()
+                }
             }
         } else {
             redact_value(core)
         };
         out.push(format!("{open}{redacted}{close}"));
     }
-    out.join(" ")
+    out.iter()
+        .zip(&parts)
+        .map(|(word, (_, gap))| format!("{word}{gap}"))
+        .collect()
 }
 
 fn is_header_name(name: &str) -> bool {
@@ -305,11 +348,16 @@ fn is_env_name(name: &str) -> bool {
 pub fn redact_command<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut mask_next = false;
+    let mut userinfo_next = false;
     for arg in args {
         let arg = arg.as_ref();
         if mask_next {
             mask_next = false;
             out.push(mask(arg));
+            continue;
+        }
+        if std::mem::take(&mut userinfo_next) {
+            out.push(mask_userinfo(arg));
             continue;
         }
         if arg.starts_with('-') {
@@ -324,8 +372,14 @@ pub fn redact_command<S: AsRef<str>>(args: &[S]) -> Vec<String> {
                     mask_next = true;
                     arg.to_string()
                 }
+                (false, Some(value)) if is_userinfo_flag(flag) => {
+                    format!("{flag}={}", mask_userinfo(value))
+                }
                 (false, Some(value)) => format!("{flag}={}", redact_value(value)),
-                (false, None) => arg.to_string(),
+                (false, None) => {
+                    userinfo_next = is_userinfo_flag(flag);
+                    arg.to_string()
+                }
             });
         } else if arg.contains(' ') {
             out.push(redact_shell(arg));
@@ -543,6 +597,29 @@ mod tests {
     }
 
     #[test]
+    fn passwords_by_other_names_are_masked() {
+        for args in [
+            &["sh", "-c", "DB_PASS=hunter2hunter2 ./run"][..],
+            &["gpg", "--passphrase", "hunter2hunter2"],
+            &["curl", "-u", "me:hunter2hunter2", "https://x.test"],
+            &["curl", "--user=me:hunter2hunter2", "https://x.test"],
+            &["sh", "-c", "curl -u me:hunter2hunter2 https://x.test"],
+        ] {
+            let out = redact_command(args).join(" ");
+            assert!(!out.contains("hunter2"), "{out}");
+        }
+        assert_eq!(
+            redact_command(&["curl", "-u", "me:hunter2hunter2"]),
+            ["curl", "-u", "me:****"]
+        );
+        // `-u` without a password is left alone.
+        assert_eq!(
+            redact_command(&["git", "push", "-u", "origin", "main"]),
+            ["git", "push", "-u", "origin", "main"]
+        );
+    }
+
+    #[test]
     fn headers_newtype_redacts_on_construction() {
         let headers = Headers::redacted([
             ("x-api-key", "sk-ant-api03-abcdefghijklmnop"),
@@ -577,6 +654,13 @@ mod tests {
             redact_command(&["sh", "-c", "mysql --password \"two secret words\" db"]).join(" ");
         assert!(!out.contains("secret") && !out.contains("words"), "{out}");
         assert!(out.ends_with(" db"), "{out}");
+        // Any whitespace separates words, and the command keeps its layout.
+        let out = redact_command(&[
+            "bash",
+            "-c",
+            "cd app\nOPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz\tnpm test",
+        ]);
+        assert_eq!(out[2], "cd app\nOPENAI_API_KEY=sk-p****\tnpm test");
         // Odd input doesn't panic.
         for odd in [
             "",
