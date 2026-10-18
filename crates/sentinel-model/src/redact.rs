@@ -243,8 +243,11 @@ fn words_with_gaps(s: &str) -> Vec<(&str, &str)> {
     let mut rest = s;
     while !rest.is_empty() {
         let (word, after) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
-        let (gap, next) =
-            after.split_at(after.find(|c: char| !c.is_whitespace()).unwrap_or(after.len()));
+        let (gap, next) = after.split_at(
+            after
+                .find(|c: char| !c.is_whitespace())
+                .unwrap_or(after.len()),
+        );
         parts.push((word, gap));
         rest = next;
     }

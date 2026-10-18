@@ -566,7 +566,10 @@ mod tests {
             is_dir: false,
             refused: false,
         });
-        assert!(stopped_within(a, Duration::from_secs(2)), "the agent is frozen");
+        assert!(
+            stopped_within(a, Duration::from_secs(2)),
+            "the agent is frozen"
+        );
         let other_stopped = stopped_within(o, Duration::from_millis(300));
         let id = h.engine().sessions().next().unwrap().info.id;
         h.release(&id, false).unwrap();
