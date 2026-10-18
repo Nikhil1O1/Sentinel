@@ -290,7 +290,15 @@ pub(crate) mod live {
                 })?;
             let stdout = child.stdout.take().expect("stdout is piped");
             let stderr = child.stderr.take().expect("stderr is piped");
-            *self.child.lock().unwrap() = Some(child);
+            {
+                let mut slot = self.child.lock().unwrap();
+                // A stop that came before the child existed had nothing to
+                // kill; it is this run's job then.
+                if self.stopped.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                }
+                *slot = Some(child);
+            }
 
             // Keep draining past the cap: closing the pipe would kill
             // eslogger with SIGPIPE on its next warning.
@@ -612,5 +620,31 @@ mod tests {
             parse_line(&line(10, 1, "/bin/zsh", r#"{"create":{"destination":{}}}"#)),
             Err(ParseError::MissingPath("create"))
         ));
+    }
+
+    /// Stopping before the source has started its child must still stop it,
+    /// or shutting down waits on eslogger forever.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stop_before_run_does_not_hang() {
+        use crate::EventSource;
+        // `yes` stands in for an eslogger that never stops printing.
+        let mut source = live::EsloggerSource::new("/usr/bin/yes");
+        let stop = source.stop_handle();
+        stop.stop();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let _ = source.run(&mut |_| {}, &mut |_| {});
+            let _ = done_tx.send(());
+        });
+        let finished = done_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .is_ok();
+        if !finished {
+            // Let the stuck run end so the test process can exit.
+            stop.stop();
+        }
+        runner.join().unwrap();
+        assert!(finished, "run kept going after stop");
     }
 }
