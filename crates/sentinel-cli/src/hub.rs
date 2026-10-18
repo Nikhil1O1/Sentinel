@@ -62,6 +62,15 @@ pub fn thaw_from_file(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
 }
 
+/// What [`Hub::release`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Released {
+    Yes,
+    NotPaused,
+    /// Paused again, on a different access than the one given.
+    PausedAgain,
+}
+
 enum Write {
     Event(LiveEvent),
     Frozen(Vec<i32>),
@@ -307,14 +316,23 @@ impl Hub {
             .is_none_or(|hit| hit.action != RuleAction::Block)
     }
 
-    /// Thaw (or kill) a paused session. Returns false if it isn't paused.
-    pub fn release(&self, id: &SessionId, kill: bool) -> Result<bool, String> {
+    /// Thaw (or kill) a paused session. With `paused_at`, only if it is still
+    /// paused on the access at that time: the one the person deciding saw.
+    pub fn release(
+        &self,
+        id: &SessionId,
+        kill: bool,
+        paused_at: Option<i64>,
+    ) -> Result<Released, String> {
         let mut engine = self.engine();
         let Some(session) = engine.session(id) else {
-            return Ok(false);
+            return Ok(Released::NotPaused);
         };
-        if session.paused.is_none() {
-            return Ok(false);
+        let Some(access) = &session.paused else {
+            return Ok(Released::NotPaused);
+        };
+        if paused_at.is_some_and(|ts| ts != access.ts) {
+            return Ok(Released::PausedAgain);
         }
         // Kill only processes still the ones recorded: a pid that exited
         // unnoticed may now belong to something else.
@@ -353,7 +371,7 @@ impl Hub {
         };
         engine.apply(&event);
         self.publish_locked(&[event]);
-        Ok(true)
+        Ok(Released::Yes)
     }
 
     /// Thaw every paused session; called on shutdown so nothing stays frozen.
@@ -365,7 +383,7 @@ impl Hub {
             .map(|s| s.info.id)
             .collect();
         for id in paused {
-            let _ = self.release(&id, false);
+            let _ = self.release(&id, false, None);
         }
         thaw_all_frozen();
         self.save_frozen();
@@ -501,9 +519,13 @@ mod tests {
             child: c,
         });
         assert!(h.frozen.lock().unwrap()[&id].contains(&c));
-        assert!(h.release(&id, false).unwrap());
+        assert_eq!(h.release(&id, false, None).unwrap(), Released::Yes);
         assert!(h.engine().session(&id).unwrap().paused.is_none());
-        assert!(!h.release(&id, false).unwrap(), "not paused any more");
+        assert_eq!(
+            h.release(&id, false, None).unwrap(),
+            Released::NotPaused,
+            "not paused any more"
+        );
         for p in [&mut agent, &mut child] {
             p.kill().unwrap();
             p.wait().unwrap();
@@ -572,7 +594,7 @@ mod tests {
         );
         let other_stopped = stopped_within(o, Duration::from_millis(300));
         let id = h.engine().sessions().next().unwrap().info.id;
-        h.release(&id, false).unwrap();
+        h.release(&id, false, None).unwrap();
         for p in [&mut agent, &mut other] {
             p.kill().unwrap();
             p.wait().unwrap();

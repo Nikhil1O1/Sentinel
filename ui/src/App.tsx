@@ -59,6 +59,11 @@ export default function App() {
     });
   }, [guard]);
 
+  const refreshAll = useCallback(() => {
+    refreshList();
+    refreshDetail();
+  }, [refreshList, refreshDetail]);
+
   useEffect(() => {
     refreshList();
     guard(api.rules(), setRules);
@@ -118,7 +123,7 @@ export default function App() {
       <main className="flex min-w-0 flex-1">
         {route.view === "alerts" && <AlertsView alerts={alerts} sessions={sessions} home={home} />}
         {route.view === "rules" && <RulesView rules={rules} />}
-        {route.view === "session" && (detail ? <SessionView detail={detail} home={home} status={status} now={now} /> : <Empty text="Loading session…" />)}
+        {route.view === "session" && (detail ? <SessionView detail={detail} home={home} status={status} now={now} onChanged={refreshAll} /> : <Empty text="Loading session…" />)}
         {route.view === "home" && <Empty text={sessions.length === 0 ? "No AI sessions yet. Start Claude Code, Codex, agy… and it will show up here." : "Loading…"} />}
       </main>
     </div>

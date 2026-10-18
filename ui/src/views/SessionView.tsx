@@ -7,7 +7,8 @@ import { Feed } from "../components/Feed";
 import { FolderMap } from "../components/FolderMap";
 import { KIND_META } from "../components/kinds";
 
-export function SessionView({ detail, home, status, now }: { detail: SessionDetail; home: string | null; status: Status | null; now: number }) {
+/** `onChanged` runs after a resume or kill, so the page shows the outcome without waiting for the live stream. */
+export function SessionView({ detail, home, status, now, onChanged }: { detail: SessionDetail; home: string | null; status: Status | null; now: number; onChanged: () => void }) {
   const s = detail.summary;
   const [tab, setTab] = useState<"map" | "processes">("map");
   const running = s.ended_at === null;
@@ -37,7 +38,7 @@ export function SessionView({ detail, home, status, now }: { detail: SessionDeta
           </div>
         </div>
 
-        {s.paused && <PausedBanner detail={detail} home={home} freezes={status?.freeze_enabled ?? false} />}
+        {s.paused && <PausedBanner detail={detail} home={home} freezes={status?.freeze_enabled ?? false} onChanged={onChanged} />}
 
         <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-5">
           <Stat label="Paths touched" value={n(s.paths)} />
@@ -74,7 +75,7 @@ export function SessionView({ detail, home, status, now }: { detail: SessionDeta
   );
 }
 
-function PausedBanner({ detail, home, freezes }: { detail: SessionDetail; home: string | null; freezes: boolean }) {
+function PausedBanner({ detail, home, freezes, onChanged }: { detail: SessionDetail; home: string | null; freezes: boolean; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const access = detail.summary.paused!;
@@ -82,11 +83,13 @@ function PausedBanner({ detail, home, freezes }: { detail: SessionDetail; home: 
     setBusy(true);
     setError(null);
     try {
-      await api.release(detail.summary.id, how);
+      await api.release(detail.summary.id, how, access.ts);
     } catch (e) {
       setError(String(e instanceof Error ? e.message : e));
     } finally {
       setBusy(false);
+      // Show the result, or the pause that replaced the one shown here.
+      onChanged();
     }
   };
   return (

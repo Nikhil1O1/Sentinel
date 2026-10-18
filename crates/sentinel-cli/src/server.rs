@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::hub::Hub;
+use crate::hub::{Hub, Released};
 
 const COOKIE: &str = "sentinel_token";
 /// Accesses returned with a session's detail; the full list is in `paths`.
@@ -321,26 +321,36 @@ async fn rules(State(state): State<AppState>) -> impl IntoResponse {
     })
 }
 
+/// Which pause a resume or kill answers: the paused access's `ts`, as the
+/// page showed it. Without it, whatever pause is current is released.
+#[derive(Deserialize)]
+struct ReleaseQuery {
+    paused_at: Option<i64>,
+}
+
 async fn resume(
     state: State<AppState>,
     peer: ConnectInfo<SocketAddr>,
     id: Path<SessionId>,
+    query: Query<ReleaseQuery>,
 ) -> Response {
-    release(state, peer, id, false).await
+    release(state, peer, id, query, false).await
 }
 
 async fn kill(
     state: State<AppState>,
     peer: ConnectInfo<SocketAddr>,
     id: Path<SessionId>,
+    query: Query<ReleaseQuery>,
 ) -> Response {
-    release(state, peer, id, true).await
+    release(state, peer, id, query, true).await
 }
 
 async fn release(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<SessionId>,
+    Query(query): Query<ReleaseQuery>,
     kill: bool,
 ) -> Response {
     if state.hub.freeze_enabled() {
@@ -361,9 +371,16 @@ async fn release(
         }
     }
     let hub = Arc::clone(&state.hub);
-    match tokio::task::spawn_blocking(move || hub.release(&id, kill)).await {
-        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(false)) => (StatusCode::CONFLICT, "session is not paused").into_response(),
+    match tokio::task::spawn_blocking(move || hub.release(&id, kill, query.paused_at)).await {
+        Ok(Ok(Released::Yes)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(Released::NotPaused)) => {
+            (StatusCode::CONFLICT, "session is not paused").into_response()
+        }
+        Ok(Ok(Released::PausedAgain)) => (
+            StatusCode::CONFLICT,
+            "the session was paused again on something else; check it before deciding",
+        )
+            .into_response(),
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -516,6 +533,77 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(status_of(&app, req).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn resume_only_releases_the_pause_the_user_saw() {
+        use sentinel_core::config::{ConfigFile, ProtectRule};
+        use sentinel_model::{now_ms, AccessKind, RuleAction};
+        use sentinel_sensor::SensorEvent;
+
+        let file = ConfigFile {
+            protect: vec![ProtectRule {
+                name: "Clients".into(),
+                paths: vec!["/clients/**".into()],
+                except: vec![],
+                action: RuleAction::Pause,
+            }],
+            ..Default::default()
+        };
+        let engine = Engine::new(Config::compile(file, "/Users/me").unwrap());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state = AppState::new(Hub::new(engine, "demo", false), 7878, rx);
+        let app = router(state.clone());
+        let hub = &state.hub;
+        let now = now_ms();
+        hub.handle(&SensorEvent::Exec {
+            ts: now,
+            pid: 100,
+            ppid: 1,
+            executable: "/usr/local/bin/claude".into(),
+            args: vec!["claude".into()],
+            cwd: None,
+        });
+        let touch = |ts: i64, path: &str| SensorEvent::File {
+            ts,
+            pid: 100,
+            ppid: 1,
+            executable: String::new(),
+            kind: AccessKind::Read,
+            path: path.into(),
+            to_path: None,
+            is_dir: false,
+            refused: false,
+        };
+        hub.handle(&touch(now + 1, "/clients/a"));
+        let id = hub.engine().sessions().next().unwrap().info.id;
+        let paused_at = |hub: &Hub| {
+            hub.engine()
+                .session(&id)
+                .unwrap()
+                .paused
+                .as_ref()
+                .map(|a| a.ts)
+        };
+        let seen = paused_at(hub).unwrap();
+        // Resumed elsewhere, then paused again on something this page hasn't shown.
+        assert_eq!(hub.release(&id, false, None).unwrap(), Released::Yes);
+        hub.handle(&touch(now + 5_000, "/clients/b"));
+        let post = |paused_at: i64| {
+            Request::post(format!("/api/sessions/{id}/resume?paused_at={paused_at}"))
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::COOKIE, format!("{COOKIE}={}", state.secret))
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50_000))))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(status_of(&app, post(seen)).await, StatusCode::CONFLICT);
+        assert_eq!(paused_at(hub), Some(now + 5_000), "the new pause stays");
+        assert_eq!(
+            status_of(&app, post(now + 5_000)).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(paused_at(hub), None);
     }
 
     #[tokio::test]

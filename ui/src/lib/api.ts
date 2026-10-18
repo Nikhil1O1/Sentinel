@@ -118,8 +118,9 @@ export const api = {
   session: (id: string) => getJson<SessionDetail>(`/api/sessions/${id}`),
   alerts: () => getJson<Access[]>("/api/alerts"),
   rules: () => getJson<Rules>("/api/rules"),
-  async release(id: string, how: "resume" | "kill") {
-    const res = await fetch(`/api/sessions/${id}/${how}`, { method: "POST", credentials: "same-origin" });
+  /** Resume or kill the pause on the access at `pausedAt`; refused if the session has since paused on another. */
+  async release(id: string, how: "resume" | "kill", pausedAt: number) {
+    const res = await fetch(`/api/sessions/${id}/${how}?paused_at=${pausedAt}`, { method: "POST", credentials: "same-origin" });
     if (!res.ok) throw new Error(await res.text());
   },
 };
