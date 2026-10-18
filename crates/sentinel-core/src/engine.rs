@@ -26,6 +26,9 @@ const ALERTS_CAP: usize = 5_000;
 /// Ended sessions kept in memory; older ones are dropped (the journal keeps
 /// them until it rotates).
 const ENDED_SESSIONS_CAP: usize = 500;
+/// Exited processes kept per session; older ones are counted, not stored.
+/// Long sessions run thousands of short commands.
+const EXITED_PROCESSES_CAP: usize = 2_000;
 /// Process names remembered per path.
 const PATH_PROCESSES_CAP: usize = 8;
 /// A repeat of the session's previous access within this window counts as
@@ -52,6 +55,8 @@ pub struct PathStats {
 pub struct Session {
     pub info: SessionInfo,
     pub processes: Vec<ProcessInfo>,
+    /// Exited processes no longer stored because of [`EXITED_PROCESSES_CAP`].
+    pub dropped_processes: u64,
     /// Live pid → index into `processes`.
     live: HashMap<i32, usize>,
     pub paths: BTreeMap<String, PathStats>,
@@ -74,6 +79,7 @@ impl Session {
         Self {
             info,
             processes: Vec::new(),
+            dropped_processes: 0,
             live: HashMap::new(),
             paths: BTreeMap::new(),
             dropped_paths: 0,
@@ -99,13 +105,39 @@ impl Session {
         procs
     }
 
+    /// Drop the oldest exited processes once there are twice the cap, so
+    /// trimming costs O(1) per process over time.
+    fn trim_processes(&mut self) {
+        let exited = self.processes.len() - self.live.len();
+        if exited <= 2 * EXITED_PROCESSES_CAP {
+            return;
+        }
+        let mut excess = exited - EXITED_PROCESSES_CAP;
+        let mut kept = Vec::with_capacity(self.processes.len() - excess);
+        let mut live = HashMap::with_capacity(self.live.len());
+        let live_at: HashMap<usize, i32> = self.live.iter().map(|(&pid, &i)| (i, pid)).collect();
+        for (i, p) in std::mem::take(&mut self.processes).into_iter().enumerate() {
+            match live_at.get(&i) {
+                Some(&pid) => {
+                    live.insert(pid, kept.len());
+                    kept.push(p);
+                }
+                None if excess > 0 => excess -= 1,
+                None => kept.push(p),
+            }
+        }
+        self.dropped_processes += (exited - EXITED_PROCESSES_CAP) as u64;
+        self.processes = kept;
+        self.live = live;
+    }
+
     pub fn summary(&self) -> SessionSummary {
         SessionSummary {
             info: self.info.clone(),
             paths: self.paths.len() as u64 + self.dropped_paths,
             totals: self.totals.clone(),
             alerts: self.alerts.len() as u64 + self.dropped_alerts,
-            processes: self.processes.len() as u64,
+            processes: self.processes.len() as u64 + self.dropped_processes,
             live_processes: self.live.len() as u64,
             paused: self.paused.clone(),
         }
@@ -401,6 +433,7 @@ impl Engine {
                     existing.executable = p.executable.clone();
                     existing.command = p.command.clone();
                 } else {
+                    s.trim_processes();
                     s.live.insert(p.pid, s.processes.len());
                     s.processes.push(p.clone());
                 }
@@ -1079,6 +1112,42 @@ mod tests {
             Some("Client work")
         );
         assert_eq!(s.alerts.len(), 1);
+    }
+
+    #[test]
+    fn exited_processes_are_capped_but_counted() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        let n = 6_000;
+        for i in 0..n {
+            let pid = 1_000 + i;
+            let ts = 2_000 + i64::from(i);
+            e.handle(&SensorEvent::Fork {
+                ts,
+                parent: 100,
+                child: pid,
+            });
+            e.handle(&SensorEvent::Exit { ts, pid });
+        }
+        e.handle(&SensorEvent::Fork {
+            ts: 9_000,
+            parent: 100,
+            child: 99_999,
+        });
+        e.handle(&file(9_001, 99_999, AccessKind::Read, "/Users/me/code/a"));
+        let s = e.session(&id).unwrap();
+        assert!(
+            s.processes.len() <= 2 * EXITED_PROCESSES_CAP + s.live_pids().len(),
+            "{} kept",
+            s.processes.len()
+        );
+        assert_eq!(s.summary().processes, u64::from(n as u32) + 2);
+        assert_eq!(s.live_pids(), vec![100, 99_999]);
+        assert!(
+            s.processes.iter().any(|p| p.pid == 1_000 + n - 1),
+            "newest kept"
+        );
+        assert_eq!(s.paths["/Users/me/code/a"].processes.len(), 1);
     }
 
     #[test]

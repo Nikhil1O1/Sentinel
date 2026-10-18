@@ -53,7 +53,7 @@ export function SessionView({ detail, home, status, now, onChanged }: { detail: 
         <section className="flex min-w-0 flex-1 flex-col">
           <div className="flex gap-1 border-b border-zinc-200 px-4 pt-2 dark:border-zinc-800">
             <Tab active={tab === "map"} onClick={() => setTab("map")} icon={<ListTree className="size-4" />} label="Folder map" />
-            <Tab active={tab === "processes"} onClick={() => setTab("processes")} icon={<Terminal className="size-4" />} label={`Processes (${detail.processes.length})`} />
+            <Tab active={tab === "processes"} onClick={() => setTab("processes")} icon={<Terminal className="size-4" />} label={`Processes (${n(s.processes)})`} />
           </div>
           {tab === "map" ? <FolderMap paths={detail.paths} home={home} /> : <Processes detail={detail} />}
         </section>
@@ -142,6 +142,11 @@ function Processes({ detail }: { detail: SessionDetail }) {
           ))}
         </tbody>
       </table>
+      {detail.processes.length < detail.summary.processes && (
+        <p className="px-4 py-3 text-[12px] text-zinc-400">
+          Showing the newest {n(detail.processes.length)} of {n(detail.summary.processes)}; older finished processes aren't kept.
+        </p>
+      )}
     </div>
   );
 }
