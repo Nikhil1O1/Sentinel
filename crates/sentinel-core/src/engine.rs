@@ -6,7 +6,7 @@
 //! sensor event and applies them to its own state; [`Engine::apply`] is the
 //! same state update on its own, which is how a journal is restored.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use sentinel_model::{
     Access, AccessKind, Command, LiveEvent, ProcessInfo, RuleAction, SessionId, SessionInfo,
@@ -26,6 +26,11 @@ const ALERTS_CAP: usize = 5_000;
 /// Ended sessions kept in memory; older ones are dropped (the journal keeps
 /// them until it rotates).
 const ENDED_SESSIONS_CAP: usize = 500;
+/// Entries (paths, processes, feed items, alerts) held across all ended
+/// sessions: about 260 MB, measured at roughly 650 bytes an entry. Each
+/// session is capped on its own, but 500 full ones would not fit in memory;
+/// the oldest go first. The newest ended session stays however big it is.
+const ENDED_WEIGHT_BUDGET: usize = 400_000;
 /// Exited processes kept per session; older ones are counted, not stored.
 /// Long sessions run thousands of short commands.
 const EXITED_PROCESSES_CAP: usize = 2_000;
@@ -90,6 +95,11 @@ impl Session {
             paused: None,
             last: None,
         }
+    }
+
+    /// How much this session holds in memory, in entries.
+    pub fn weight(&self) -> usize {
+        self.paths.len() + self.processes.len() + self.recent.len() + self.alerts.len()
     }
 
     pub fn live_pids(&self) -> Vec<i32> {
@@ -181,6 +191,8 @@ pub struct Engine {
     order: Vec<SessionId>,
     /// Sentinel's own pid; its accesses are never recorded.
     own_pid: i32,
+    /// [`ENDED_WEIGHT_BUDGET`]; a field so tests can use a small one.
+    ended_weight_budget: usize,
 }
 
 impl Engine {
@@ -191,6 +203,7 @@ impl Engine {
             sessions: HashMap::new(),
             order: Vec::new(),
             own_pid: std::process::id() as i32,
+            ended_weight_budget: ENDED_WEIGHT_BUDGET,
         }
     }
 
@@ -518,9 +531,11 @@ impl Engine {
         out
     }
 
-    /// Drop the oldest ended sessions beyond [`ENDED_SESSIONS_CAP`].
+    /// Drop the oldest ended sessions beyond [`ENDED_SESSIONS_CAP`], and
+    /// while the ended ones together hold more than the weight budget.
     fn evict_ended(&mut self) {
-        let ended = self
+        // Oldest first.
+        let ended: Vec<SessionId> = self
             .order
             .iter()
             .filter(|id| {
@@ -528,16 +543,27 @@ impl Engine {
                     .get(id)
                     .is_some_and(|s| s.info.ended_at.is_some())
             })
-            .count();
-        if ended <= ENDED_SESSIONS_CAP {
+            .copied()
+            .collect();
+        let mut weight: usize = ended.iter().map(|id| self.sessions[id].weight()).sum();
+        let mut excess = ended.len().saturating_sub(ENDED_SESSIONS_CAP);
+        let mut dropped = HashSet::new();
+        // The newest ended session is never dropped here.
+        for id in ended.iter().take(ended.len().saturating_sub(1)) {
+            if excess == 0 && weight <= self.ended_weight_budget {
+                break;
+            }
+            weight -= self.sessions[id].weight();
+            excess = excess.saturating_sub(1);
+            dropped.insert(*id);
+        }
+        if dropped.is_empty() {
             return;
         }
-        let mut excess = ended - ENDED_SESSIONS_CAP;
         let sessions = &mut self.sessions;
         self.order.retain(|id| {
-            let drop = excess > 0 && sessions.get(id).is_some_and(|s| s.info.ended_at.is_some());
+            let drop = dropped.contains(id);
             if drop {
-                excess -= 1;
                 sessions.remove(id);
             }
             !drop
@@ -1112,6 +1138,42 @@ mod tests {
             Some("Client work")
         );
         assert_eq!(s.alerts.len(), 1);
+    }
+
+    #[test]
+    fn ended_sessions_are_dropped_oldest_first_once_they_hold_too_much() {
+        let mut e = engine();
+        let mut ids = Vec::new();
+        for n in 0..7 {
+            let pid = 100 + n;
+            let ts = 1_000 * (i64::from(n) + 1);
+            let out = e.handle(&exec(ts, pid, 50, CLAUDE, &["claude"]));
+            let LiveEvent::SessionStarted(info) = &out.events[0] else {
+                panic!("expected a session, got {:?}", out.events[0]);
+            };
+            ids.push(info.id);
+            if n < 6 {
+                for i in 0..100 {
+                    let path = format!("/Users/me/code/s{n}/f{i}");
+                    e.handle(&file(ts + 1 + i64::from(i), pid, AccessKind::Read, &path));
+                }
+                e.handle(&SensorEvent::Exit { ts: ts + 500, pid });
+            }
+            if n == 0 {
+                // Room for two sessions like this one, and not three.
+                let weight = e.session(&ids[0]).unwrap().weight();
+                assert!(weight >= 100, "weight {weight}");
+                e.ended_weight_budget = 2 * weight + weight / 2;
+            }
+        }
+        // Each new session trims the ended ones before it: 0, 1, 2 and 3 went.
+        let kept: Vec<bool> = ids.iter().map(|id| e.session(id).is_some()).collect();
+        assert_eq!(kept, [false, false, false, false, true, true, true]);
+        // The newest ended session stays however big it is.
+        e.ended_weight_budget = 1;
+        e.handle(&exec(9_000, 200, 50, CLAUDE, &["claude"]));
+        assert!(e.session(&ids[5]).is_some(), "newest ended session kept");
+        assert!(e.session(&ids[4]).is_none());
     }
 
     #[test]
