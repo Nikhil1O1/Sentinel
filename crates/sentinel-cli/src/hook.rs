@@ -154,24 +154,33 @@ fn render(agent: Agent, event: Option<&str>, verdict: Verdict) -> Option<Value> 
 }
 
 fn decide(config: &Config, guard: &GlobSet, call: &Call) -> Verdict {
-    let paths = candidates(&call.tool, &call.input, &call.cwd, config.home());
-    let by_rule = match paths
-        .iter()
-        .filter_map(|p| config.protected(p).map(|hit| (hit, p)))
-        .max_by_key(|(hit, _)| rank(hit))
-    {
-        None => Verdict::Allow,
-        Some((hit, path)) => {
+    let home = config.home();
+    let paths = candidates(&call.tool, &call.input, &call.cwd, home);
+    let touched = paths.iter().filter_map(|p| {
+        let hit = config.protected(p)?;
+        let reason = format!(
+            "Sentinel: {} touches {p}, which is protected by \"{}\".",
+            call.tool, hit.rule
+        );
+        Some((hit, reason))
+    });
+    let searched = searched_folders(&call.tool, &call.input, &call.cwd, home)
+        .into_iter()
+        .filter_map(|dir| {
+            let hit = config.protected_inside(&dir)?;
             let reason = format!(
-                "Sentinel: {} touches {path}, which is protected by \"{}\".",
+                "Sentinel: {} searches {dir}, which holds files protected by \"{}\".",
                 call.tool, hit.rule
             );
-            match hit.action {
-                RuleAction::Alert => Verdict::Allow,
-                RuleAction::Pause => Verdict::Ask(reason),
-                RuleAction::Block => Verdict::Deny(reason),
-            }
-        }
+            Some((hit, reason))
+        });
+    let by_rule = match touched.chain(searched).max_by_key(|(hit, _)| rank(hit)) {
+        None => Verdict::Allow,
+        Some((hit, reason)) => match hit.action {
+            RuleAction::Alert => Verdict::Allow,
+            RuleAction::Pause => Verdict::Ask(reason),
+            RuleAction::Block => Verdict::Deny(reason),
+        },
     };
     if matches!(by_rule, Verdict::Deny(_)) || READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
         return by_rule;
@@ -280,32 +289,120 @@ fn candidates(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<String> {
         out.extend(spellings(&joined, cwd, home));
     }
     if let Some(command) = input.get("command").and_then(Value::as_str) {
-        // Follow `cd` so later relative paths resolve where the shell would.
-        let mut dir = cwd.to_string();
-        let mut after_cd = false;
-        for word in shell_words(&expand_vars(command, home)) {
-            if word == SEPARATOR {
-                // A bare `cd` goes home.
-                if std::mem::take(&mut after_cd) {
-                    dir = home.to_string();
-                    out.push(dir.clone());
-                }
-            } else if after_cd {
-                // `cd -P dir`, `cd -- dir`: options come before the target.
+        for (dir, words) in simple_commands(&expand_vars(command, home), cwd, home) {
+            let is_cd = is_cd(&words[0]);
+            // A bare `cd` goes home.
+            if is_cd && cd_target(&words).is_none() {
+                out.push(home.to_string());
+            }
+            for word in words.iter().skip(usize::from(is_cd)) {
                 if !word.starts_with('-') {
-                    out.extend(spellings(&word, &dir, home));
-                    dir = resolve(&word, &dir, home);
-                    after_cd = false;
+                    out.extend(spellings(word, &dir, home));
                 }
-            } else if word == "cd" || word == "pushd" {
-                after_cd = true;
-            } else if !word.starts_with('-') {
-                out.extend(spellings(&word, &dir, home));
             }
         }
-        if after_cd {
-            out.push(home.to_string());
+    }
+    out
+}
+
+/// Programs that read everything under the folders they're given.
+const RECURSIVE_COMMANDS: &[&str] = &[
+    "rg", "ag", "ack", "find", "fd", "du", "tree", "tar", "zip", "rsync", "scp",
+];
+
+/// `-r`, `-R`, `-rn`, `--recursive`: how grep, cp, ls and others recurse.
+fn recursive_flag(word: &str) -> bool {
+    word == "--recursive"
+        || word.strip_prefix('-').is_some_and(|f| {
+            !f.starts_with('-')
+                && f.chars().all(|c| c.is_ascii_alphanumeric())
+                && f.contains(['r', 'R'])
+        })
+}
+
+/// Folders the tool searches through, everything under them included.
+fn searched_folders(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let base = ["path", "dir_path", "directory"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(Value::as_str))
+        .map(|b| expand_vars(b, home));
+    let base = base.as_deref().unwrap_or(cwd);
+    if ["Grep", "search_file_content"].contains(&tool) {
+        out.extend(spellings(base, cwd, home));
+    }
+    if tool.eq_ignore_ascii_case("glob") {
+        let pattern = input
+            .get("pattern")
+            .and_then(Value::as_str)
+            .map(|p| expand_vars(p, home))
+            .unwrap_or_default();
+        if pattern.contains("**") {
+            let joined = absolute(&pattern, &resolve(base, cwd, home), home);
+            let joined = joined.to_string_lossy();
+            let before = &joined[..joined.find("**").unwrap_or(joined.len())];
+            out.extend(spellings(before.trim_end_matches('/'), cwd, home));
         }
+    }
+    if let Some(command) = input.get("command").and_then(Value::as_str) {
+        for (dir, words) in simple_commands(&expand_vars(command, home), cwd, home) {
+            let program = words[0].rsplit('/').next().unwrap_or_default();
+            if !RECURSIVE_COMMANDS.contains(&program) && !words.iter().any(|w| recursive_flag(w)) {
+                continue;
+            }
+            let folders: Vec<String> = words[1..]
+                .iter()
+                .filter(|w| !w.starts_with('-'))
+                .flat_map(|w| spellings(w, &dir, home))
+                .filter(|p| Path::new(p).is_dir())
+                .collect();
+            // Without a folder they search the one they run in.
+            if folders.is_empty() {
+                out.push(dir);
+            } else {
+                out.extend(folders);
+            }
+        }
+    }
+    out
+}
+
+fn is_cd(word: &str) -> bool {
+    word == "cd" || word == "pushd"
+}
+
+/// `cd -P dir`, `cd -- dir`: options come before the target.
+fn cd_target(words: &[String]) -> Option<&String> {
+    words[1..].iter().find(|w| !w.starts_with('-'))
+}
+
+/// The commands in a command line, each with its words and the folder it
+/// runs in: `cd` changes that folder for the commands after it, as the
+/// shell would.
+fn simple_commands(command: &str, cwd: &str, home: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut dir = cwd.to_string();
+    let mut words = Vec::new();
+    for word in shell_words(command)
+        .into_iter()
+        .chain([SEPARATOR.to_string()])
+    {
+        if word != SEPARATOR {
+            words.push(word);
+            continue;
+        }
+        if words.is_empty() {
+            continue;
+        }
+        let words = std::mem::take(&mut words);
+        let here = dir.clone();
+        if is_cd(&words[0]) {
+            dir = match cd_target(&words) {
+                Some(target) => resolve(target, &dir, home),
+                None => home.to_string(),
+            };
+        }
+        out.push((here, words));
     }
     out
 }
@@ -849,6 +946,33 @@ mod tests {
         for (tool, input) in [
             ("Bash", json!({"command": "cat ~/code/*/README.md"})),
             ("Glob", json!({"pattern": "src/**/*.rs"})),
+        ] {
+            let v = check(&c, &call_in(&home, tool, input.clone()));
+            assert_eq!(v, Verdict::Allow, "{input}");
+        }
+    }
+
+    #[test]
+    fn recursive_searches_from_a_folder_above_a_protected_one() {
+        let (_dir, c, home) = disk_home();
+        for (tool, input) in [
+            ("Bash", json!({"command": "grep -r PRIVATE ~"})),
+            ("Bash", json!({"command": "grep -rn PRIVATE ~/"})),
+            ("Bash", json!({"command": "rg PRIVATE ~"})),
+            ("Bash", json!({"command": "find ~ -name 'id_*'"})),
+            ("Bash", json!({"command": "cd ~ && grep -R PRIVATE"})),
+            ("Grep", json!({"pattern": "PRIVATE", "path": home})),
+            ("Glob", json!({"pattern": "**/id_rsa", "path": home})),
+        ] {
+            let v = check(&c, &call_in(&home, tool, input.clone()));
+            assert!(matches!(v, Verdict::Deny(_)), "{input}: {v:?}");
+        }
+        for (tool, input) in [
+            ("Bash", json!({"command": "grep -r TODO src"})),
+            ("Bash", json!({"command": "rg TODO"})),
+            ("Bash", json!({"command": "ls -la ~"})),
+            ("Grep", json!({"pattern": "TODO"})),
+            ("Glob", json!({"pattern": "*.md", "path": home})),
         ] {
             let v = check(&c, &call_in(&home, tool, input.clone()));
             assert_eq!(v, Verdict::Allow, "{input}");

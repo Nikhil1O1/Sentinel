@@ -269,6 +269,9 @@ struct CompiledProtect {
     action: RuleAction,
     paths: GlobSet,
     except: GlobSet,
+    /// The fixed folder or file each pattern starts from (`~/.ssh` for
+    /// `~/.ssh/**`); none for patterns that match anywhere (`**/.env`).
+    roots: Vec<String>,
 }
 
 /// What made a process an agent.
@@ -329,6 +332,12 @@ impl Config {
             .into_iter()
             .map(|rule| {
                 Ok(CompiledProtect {
+                    roots: rule
+                        .paths
+                        .iter()
+                        .flat_map(|p| expand(p, &home))
+                        .filter_map(|p| fixed_root(&p))
+                        .collect(),
                     paths: glob_set(&rule.name, &rule.paths, &home)?,
                     except: glob_set(&rule.name, &rule.except, &home)?,
                     action: rule.action,
@@ -389,6 +398,32 @@ impl Config {
             })
     }
 
+    /// The strictest rule protecting something inside `dir`, for a search
+    /// that reads everything under it (`grep -r … ~` reaches `~/.ssh`).
+    /// Patterns that match anywhere, like `**/.env`, are left out: every
+    /// folder could hold one.
+    pub fn protected_inside(&self, dir: &str) -> Option<RuleHit> {
+        let fold = |s: &str| {
+            if CASE_INSENSITIVE {
+                s.to_lowercase()
+            } else {
+                s.to_string()
+            }
+        };
+        let prefix = fold(&format!("{}/", dir.trim_end_matches('/')));
+        self.protect
+            .iter()
+            .filter(|rule| rule.roots.iter().any(|r| fold(r).starts_with(&prefix)))
+            .fold(None::<&CompiledProtect>, |best, rule| match best {
+                Some(b) if strictness(b.action) >= strictness(rule.action) => Some(b),
+                _ => Some(rule),
+            })
+            .map(|rule| RuleHit {
+                rule: rule.name.clone(),
+                action: rule.action,
+            })
+    }
+
     /// Noise that isn't recorded (unless it's also protected).
     pub fn ignored(&self, path: &str) -> bool {
         self.ignore.is_match(path)
@@ -415,6 +450,17 @@ fn basename(path: &str) -> &str {
 
 /// Compile patterns, expanding `~` and adding the `/private` spelling that
 /// macOS reports for `/tmp`, `/var` and `/etc`.
+/// The part of a pattern before its first wildcard, cut back to a whole
+/// path component: `/home/me/.ssh/**` -> `/home/me/.ssh`.
+fn fixed_root(pattern: &str) -> Option<String> {
+    let fixed = match pattern.find(['*', '?', '[', '{']) {
+        Some(i) => &pattern[..pattern[..i].rfind('/')?],
+        None => pattern,
+    };
+    let fixed = fixed.trim_end_matches('/');
+    (!fixed.is_empty()).then(|| fixed.to_string())
+}
+
 fn glob_set(rule: &str, patterns: &[impl AsRef<str>], home: &str) -> Result<GlobSet, ConfigError> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
@@ -485,6 +531,22 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn folders_holding_protected_paths() {
+        // Defaults: ~/.ssh/** among others, and **/.env, which has no folder.
+        let c = config();
+        let hit = |dir| c.protected_inside(dir).map(|h| h.rule);
+        assert_eq!(hit("/Users/me").as_deref(), Some("SSH keys"));
+        assert_eq!(hit("/").as_deref(), Some("SSH keys"));
+        assert_eq!(
+            hit("/Users/me/.ssh"),
+            None,
+            "the folder itself is a direct hit"
+        );
+        assert_eq!(hit("/Users/me/code/app"), None);
+        assert_eq!(hit("/Users/meg"), None);
     }
 
     #[test]
