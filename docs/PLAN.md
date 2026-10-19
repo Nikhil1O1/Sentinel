@@ -48,8 +48,8 @@ It runs on your machine only. Nothing is uploaded.
 ### Event sources
 | OS | Source | Before-access? | Notes |
 |---|---|---|---|
-| macOS | `sudo eslogger exec fork exit open create rename unlink readdir truncate` | No | Root + Full Disk Access. JSON is not a stable API; the parser reads only what it needs and counts lines it can't parse. The exec `env` array is never read. |
-| Linux | `fanotify`, `FAN_MARK_FILESYSTEM` on each local filesystem | Yes, for `block` rules (`FAN_OPEN_PERM`) | Execs are permission events so the parent pid is read before the program runs. Kernels without `CONFIG_FANOTIFY_ACCESS_PERMISSIONS` (e.g. Docker Desktop) fall back to notify-only. Creates, deletes and renames are not reported yet (need `FAN_REPORT_DFID_NAME`). |
+| macOS | `sudo eslogger exec fork exit open create rename unlink readdir truncate clone copyfile link exchangedata` | No | Root + Full Disk Access. JSON is not a stable API; the parser reads only what it needs and counts lines it can't parse. The exec `env` array is never read. A clone, copyfile or hard link counts as reading its source (`cp -c` opens nothing). eslogger runs in its own process group (it hides its own group's events), and a gap in `global_seq_num` is reported as dropped events. |
+| Linux | `fanotify`, `FAN_MARK_FILESYSTEM` on each local filesystem | Yes, for `block` rules (`FAN_OPEN_PERM`) | Execs are permission events so the parent pid is read before the program runs. Kernels without `CONFIG_FANOTIFY_ACCESS_PERMISSIONS` (e.g. Docker Desktop) fall back to notify-only. Linux reports no forks, so the first time a process appears its unseen ancestors are reported as forks (subshells never exec); a pid whose `/proc` start time changed is a new process. The event queue is unlimited, reads stay within the open-file limit, and new mounts are marked as they appear. Creates, deletes and renames are not reported yet (need `FAN_REPORT_DFID_NAME`). |
 | Windows | ETW: Microsoft-Windows-Kernel-Process and Kernel-File | No | Administrator. Kernel device paths mapped to drive letters, reported with `/`. Untested on real Windows so far (compiles and lints only). |
 
 ### Agent detection
@@ -57,7 +57,8 @@ An exec whose executable path, `argv[0]` basename or interpreter script
 (`node …/codex.js`) matches an agent rule starts a session, unless its parent is
 already in one. Children join through fork/exec, or through their parent pid
 when those were missed. Processes already running at startup are picked up from
-a process snapshot. A session ends when its last process exits.
+a process snapshot, taken again once the event source is live so an agent
+launched in between isn't missed. A session ends when its last process exits.
 
 ### Rules
 Defaults (SSH keys, cloud credentials, `.env`, private keys, registry tokens,
@@ -77,7 +78,9 @@ sessions are thawed when Sentinel exits (Ctrl-C, SIGTERM, SIGHUP, panic).
 ### Storage
 Every live event is appended to `journal.jsonl` (owner-only on Unix, rotated
 at 256 MB, three rotated files kept) by a writer thread and replayed through
-the engine on start. Pids Sentinel has stopped are recorded in `frozen.json`
+the engine on start. Ended sessions are kept in memory up to 500 of them and
+about 400,000 entries (paths, processes, feed items, alerts) together; the
+oldest go first and stay in the journal until it rotates. Pids Sentinel has stopped are recorded in `frozen.json`
 and thawed on the next start if Sentinel was killed. Data dir: `/Library/Application
 Support/Sentinel` (macOS, root), `/var/lib/sentinel` (Linux, root),
 `%ProgramData%\Sentinel` (Windows), else `~/.sentinel`.
@@ -94,8 +97,10 @@ foreign `Origin` are refused.
 (Claude Code `PreToolUse`, Gemini CLI `BeforeTool`, Cursor `beforeReadFile` /
 `beforeShellExecution`). It checks the paths a call names (file paths, path
 lists, glob patterns, words of shell commands, following `cd`) against the
-rules, also with symlinks resolved and wildcards expanded on disk: block
-rules deny; pause rules ask where the agent can ask (Claude Code, Cursor shell
+rules, also with symlinks resolved and wildcards expanded on disk. A search
+that reads everything under a folder (`grep -r`, `rg`, `find`, the Grep tool,
+`**` globs) counts as touching what is protected inside it, for rules with a
+fixed folder (`~/.ssh/**`, not `**/.env`). Block rules deny; pause rules ask where the agent can ask (Claude Code, Cursor shell
 commands) and deny where it can't (Gemini CLI, Cursor file reads). Unreadable config or input never results in "allow". A call that may
 change Sentinel's config or an agent's hook settings (any tool but the
 read-only ones, shell commands included) asks first, or is denied where the
