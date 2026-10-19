@@ -82,6 +82,10 @@ struct Event {
     unlink: Option<Target>,
     readdir: Option<Target>,
     truncate: Option<Target>,
+    clone: Option<Copy>,
+    copyfile: Option<Copy>,
+    link: Option<Link>,
+    exchangedata: Option<ExchangeData>,
 }
 
 #[derive(Deserialize)]
@@ -122,6 +126,25 @@ struct Rename {
     source: File,
     #[serde(default)]
     destination: Value,
+}
+
+/// `clone` and `copyfile`: the new file arrives as its own create event.
+#[derive(Deserialize)]
+struct Copy {
+    source: File,
+}
+
+#[derive(Deserialize)]
+struct Link {
+    source: File,
+    target_dir: File,
+    target_filename: String,
+}
+
+#[derive(Deserialize)]
+struct ExchangeData {
+    file1: File,
+    file2: File,
 }
 
 fn is_dir_mode(mode: u32) -> bool {
@@ -232,6 +255,21 @@ pub fn parse_line(line: &str) -> Result<Vec<SensorEvent>, ParseError> {
         vec![file(AccessKind::List, readdir.target.path, None, true)]
     } else if let Some(truncate) = event.truncate {
         vec![file(AccessKind::Write, truncate.target.path, None, false)]
+    } else if let Some(copy) = event.clone.or(event.copyfile) {
+        // These copy a file without opening it, so count them as reading it.
+        vec![file(AccessKind::Read, copy.source.path, None, false)]
+    } else if let Some(link) = event.link {
+        // A hard link reaches the same contents under a new name.
+        let new = join(&link.target_dir.path, &link.target_filename);
+        vec![
+            file(AccessKind::Read, link.source.path, None, false),
+            file(AccessKind::Create, new, None, false),
+        ]
+    } else if let Some(exchange) = event.exchangedata {
+        vec![
+            file(AccessKind::Write, exchange.file1.path, None, false),
+            file(AccessKind::Write, exchange.file2.path, None, false),
+        ]
     } else {
         vec![]
     };
@@ -250,7 +288,19 @@ pub(crate) mod live {
     /// Events Sentinel subscribes to. `write` is left out on purpose (one
     /// event per `write()` call); opens for writing and truncates cover it.
     pub const ESLOGGER_EVENTS: &[&str] = &[
-        "exec", "fork", "exit", "open", "create", "rename", "unlink", "readdir", "truncate",
+        "exec",
+        "fork",
+        "exit",
+        "open",
+        "create",
+        "rename",
+        "unlink",
+        "readdir",
+        "truncate",
+        "clone",
+        "copyfile",
+        "link",
+        "exchangedata",
     ];
 
     /// Cap on stderr kept for error messages.
@@ -589,6 +639,86 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    fn kinds_and_paths(events: &[SensorEvent]) -> Vec<(AccessKind, &str)> {
+        events
+            .iter()
+            .map(|e| match e {
+                SensorEvent::File { kind, path, .. } => (*kind, path.as_str()),
+                other => panic!("not a file event: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Copies that never open the source: `cp -c` (clone), `ln` (link) and
+    /// the copyfile syscall. A clone or copyfile reports its new file as a
+    /// separate create event; a link doesn't.
+    #[test]
+    fn copies_without_an_open_read_the_source() {
+        let clone = parse_line(&line(
+            10,
+            1,
+            "/bin/cp",
+            &format!(
+                r#"{{"clone":{{"source":{},"target_dir":{},"target_name":"k"}}}}"#,
+                file_json("/home/.ssh/id_rsa", REG),
+                file_json("/tmp", DIR)
+            ),
+        ))
+        .unwrap();
+        assert_eq!(
+            kinds_and_paths(&clone),
+            [(AccessKind::Read, "/home/.ssh/id_rsa")]
+        );
+        let link = parse_line(&line(
+            10,
+            1,
+            "/bin/ln",
+            &format!(
+                r#"{{"link":{{"source":{},"target_dir":{},"target_filename":"k"}}}}"#,
+                file_json("/home/.ssh/id_rsa", REG),
+                file_json("/tmp", DIR)
+            ),
+        ))
+        .unwrap();
+        assert_eq!(
+            kinds_and_paths(&link),
+            [
+                (AccessKind::Read, "/home/.ssh/id_rsa"),
+                (AccessKind::Create, "/tmp/k")
+            ]
+        );
+        let copyfile = parse_line(&line(
+            10,
+            1,
+            "/bin/cp",
+            &format!(
+                r#"{{"copyfile":{{"source":{},"target_file":null,"target_dir":{},"target_name":"k","mode":420,"flags":0}}}}"#,
+                file_json("/home/.ssh/id_rsa", REG),
+                file_json("/tmp", DIR)
+            ),
+        ))
+        .unwrap();
+        assert_eq!(
+            kinds_and_paths(&copyfile),
+            [(AccessKind::Read, "/home/.ssh/id_rsa")]
+        );
+        let exchange = parse_line(&line(
+            10,
+            1,
+            "/usr/bin/x",
+            &format!(
+                r#"{{"exchangedata":{{"file1":{},"file2":{}}}}}"#,
+                file_json("/p/a", REG),
+                file_json("/p/b", REG)
+            ),
+        ))
+        .unwrap();
+        assert_eq!(
+            kinds_and_paths(&exchange),
+            [(AccessKind::Write, "/p/a"), (AccessKind::Write, "/p/b")]
+        );
     }
 
     #[test]
