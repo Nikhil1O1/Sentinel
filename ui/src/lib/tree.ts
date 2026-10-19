@@ -91,7 +91,7 @@ function compress(node: TreeNode): TreeNode {
       return { ...only, name: `${node.name}/${only.name}` };
     }
   }
-  if (node.name === "" && node.children.length === 1 && node.children[0].children.length > 0) {
+  if (node.name === "" && node.children.length === 1 && !node.own && node.children[0].children.length > 0) {
     const only = node.children[0];
     return { ...only, name: "/" + only.name };
   }

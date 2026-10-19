@@ -34,3 +34,10 @@ test("only the rows in view are drawn, plus some either side", () => {
   assert.deepEqual(windowOf(30, 0, 600, 24, 10), [0, 30]);
   assert.deepEqual(windowOf(0, 0, 600, 24, 10), [0, 0]);
 });
+
+test("a listing of / stays when everything else is under one folder", () => {
+  const root = buildTree([entry("/"), entry("/Users/n/a.ts"), entry("/Users/n/b.ts")]);
+  assert.equal(root.path, "");
+  assert.equal(root.own?.path, "/");
+  assert.deepEqual(names(visibleRows(root, false, new Map())), ["", "Users/n", "a.ts", "b.ts"]);
+});
