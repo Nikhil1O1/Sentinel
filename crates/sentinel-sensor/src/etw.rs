@@ -20,6 +20,7 @@ use ferrisetw::trace::UserTrace;
 use ferrisetw::EventRecord;
 use sentinel_model::{now_ms, AccessKind};
 
+use crate::procs::{same_process, Lru};
 use crate::winpath::{slashes, to_dos_path};
 use crate::{EventSource, SensorError, SensorEvent, SourceStats, StopHandle};
 
@@ -71,10 +72,11 @@ struct Open {
     written: bool,
 }
 
-#[derive(Default)]
 struct State {
     drives: Vec<(String, String)>,
-    opens: HashMap<usize, Open>,
+    /// Creates are reported before they complete and failed ones never get a
+    /// Close, so this is bounded; what is dropped is the handle unused longest.
+    opens: Lru<usize, Open>,
     /// pid → (ppid, executable)
     procs: HashMap<i32, (i32, String)>,
 }
@@ -93,7 +95,8 @@ impl EventSource for EtwSource {
     ) -> Result<SourceStats, SensorError> {
         let state = Arc::new(Mutex::new(State {
             drives: drive_map(),
-            ..Default::default()
+            opens: Lru::new(OPENS_CAP),
+            procs: HashMap::new(),
         }));
         // Bounded so a stalled consumer drops events instead of growing
         // without limit; drops are counted.
@@ -156,8 +159,11 @@ impl EventSource for EtwSource {
                     stats.events += 1;
                     // Looked up here rather than in the ETW callback, which
                     // must return quickly or the kernel drops events.
-                    if let SensorEvent::Exec { pid, args, cwd, .. } = &mut event {
-                        (*args, *cwd) = command_line(*pid);
+                    if let SensorEvent::Exec {
+                        ts, pid, args, cwd, ..
+                    } = &mut event
+                    {
+                        (*args, *cwd) = command_line(*pid, *ts);
                     }
                     sink(event);
                 }
@@ -221,11 +227,6 @@ fn on_file(st: &mut State, record: &EventRecord, parser: &Parser) -> Option<Sens
             let options = parser.try_parse::<u32>("CreateOptions").unwrap_or(0);
             let path = to_dos_path(&st.drives, &name);
             let is_dir = options & FILE_DIRECTORY_FILE != 0;
-            // Creates are reported before they complete and failed ones never
-            // get a Close, so the table is bounded by starting over.
-            if st.opens.len() >= OPENS_CAP {
-                st.opens.clear();
-            }
             if let Some(fo) = file_object {
                 st.opens.insert(
                     fo,
@@ -310,8 +311,10 @@ fn on_file(st: &mut State, record: &EventRecord, parser: &Parser) -> Option<Sens
     })
 }
 
-/// Command line and working directory of a just-started process.
-fn command_line(pid: i32) -> (Vec<String>, Option<String>) {
+/// Command line and working directory of the process that started at
+/// `started_ms`. This runs well after the start event, so the pid may belong
+/// to a newer process by now; its command line isn't this one's.
+fn command_line(pid: i32, started_ms: i64) -> (Vec<String>, Option<String>) {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut system = System::new();
     let pid = Pid::from_u32(pid as u32);
@@ -322,7 +325,10 @@ fn command_line(pid: i32) -> (Vec<String>, Option<String>) {
             .with_cmd(UpdateKind::Always)
             .with_cwd(UpdateKind::Always),
     );
-    let Some(p) = system.process(pid) else {
+    let Some(p) = system
+        .process(pid)
+        .filter(|p| same_process(started_ms, p.start_time()))
+    else {
         return (Vec::new(), None);
     };
     (

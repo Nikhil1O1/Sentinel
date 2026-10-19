@@ -3,7 +3,8 @@
 //! it can be tested anywhere.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 
 /// What `/proc/<pid>/stat` says about a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +49,87 @@ pub(crate) fn unseen_ancestry(
     }
     chain.reverse();
     chain
+}
+
+/// Whether a process now running under a pid is the one an event at
+/// `event_ms` was about, rather than a newer one that reused the pid: that
+/// one started after the event. Start times have one-second resolution.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn same_process(event_ms: i64, process_start_secs: u64) -> bool {
+    (process_start_secs as i64).saturating_mul(1000) <= event_ms + 1000
+}
+
+/// A map that keeps at most `cap` entries, dropping the one used longest ago.
+/// Open-file tables need this: an open whose close is never seen would
+/// otherwise stay forever, but starting over loses the handles still in use.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct Lru<K, V> {
+    cap: usize,
+    map: HashMap<K, (V, u64)>,
+    /// Use order, oldest first; an entry is current only if its tick matches
+    /// the map's, the rest are skipped and dropped as they come up.
+    order: VecDeque<(K, u64)>,
+    tick: u64,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl<K: Hash + Eq + Clone, V> Lru<K, V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            tick: 0,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        self.tick += 1;
+        self.order.push_back((key.clone(), self.tick));
+        self.map.insert(key, (value, self.tick));
+        self.trim();
+    }
+
+    /// Without counting as a use.
+    pub(crate) fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key).map(|(v, _)| v)
+    }
+
+    pub(crate) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let entry = self.map.get_mut(key)?;
+        self.tick += 1;
+        entry.1 = self.tick;
+        self.order.push_back((key.clone(), self.tick));
+        self.trim();
+        // Trimming drops others only, never the entry just used.
+        self.map.get_mut(key).map(|(v, _)| v)
+    }
+
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        self.map.remove(key).map(|(v, _)| v)
+    }
+
+    fn trim(&mut self) {
+        while self.map.len() > self.cap {
+            let Some((key, tick)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&key).is_some_and(|(_, t)| *t == tick) {
+                self.map.remove(&key);
+            }
+        }
+        // Uses and removals leave stale entries behind; sweep them out now
+        // and then so the queue stays proportional to the map.
+        if self.order.len() > 4 * self.cap.max(16) {
+            let map = &self.map;
+            self.order
+                .retain(|(k, t)| map.get(k).is_some_and(|(_, current)| current == t));
+        }
+    }
 }
 
 /// A filesystem or mount a source has put a mark on.
@@ -199,6 +281,55 @@ mod tests {
         // A loop in the data can't hang it.
         let t = tree(&[(5, 6), (6, 5)]);
         assert!(unseen_ancestry(5, |_| false, |p| t.get(&p).copied()).len() <= MAX_DEPTH);
+    }
+
+    #[test]
+    fn a_pid_reused_after_the_event_is_a_different_process() {
+        // Started at the event's second, or earlier: the same process.
+        assert!(same_process(5_500, 5));
+        assert!(same_process(5_500, 1));
+        // Started a second or more after the event: a newer one has the pid.
+        assert!(same_process(5_500, 6));
+        assert!(!same_process(5_500, 7));
+    }
+
+    #[test]
+    fn the_least_recently_used_entry_is_dropped_first() {
+        let mut lru = Lru::new(3);
+        for k in 1..=3 {
+            lru.insert(k, k * 10);
+        }
+        // Using 1 makes 2 the oldest.
+        *lru.get_mut(&1).unwrap() += 1;
+        lru.insert(4, 40);
+        assert_eq!(lru.len(), 3);
+        assert_eq!(lru.get(&2), None);
+        assert_eq!(lru.get(&1), Some(&11));
+        assert_eq!(lru.get(&3), Some(&30));
+        assert_eq!(lru.get(&4), Some(&40));
+        assert_eq!(lru.remove(&3), Some(30));
+        assert_eq!(lru.get(&3), None);
+        // Inserting an existing key replaces it without growing.
+        lru.insert(1, 100);
+        assert_eq!((lru.len(), lru.get(&1)), (2, Some(&100)));
+    }
+
+    #[test]
+    fn a_busy_handle_survives_a_flood_of_unclosed_ones() {
+        let mut lru = Lru::new(100);
+        lru.insert(0usize, "log");
+        for k in 1..10_000 {
+            // Opens whose close never comes.
+            lru.insert(k, "failed");
+            // The log keeps being written to.
+            assert!(lru.get_mut(&0).is_some(), "lost after {k} opens");
+        }
+        assert_eq!(lru.len(), 100);
+        assert!(
+            lru.order.len() <= 4 * 100 + 2,
+            "queue grew to {}",
+            lru.order.len()
+        );
     }
 
     const INFO: &str = "\
