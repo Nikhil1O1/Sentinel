@@ -20,7 +20,9 @@ pub fn snapshot() -> Vec<RunningProcess> {
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
+        // Linux lists every thread as a process too, unless told not to.
         ProcessRefreshKind::nothing()
+            .without_tasks()
             .with_exe(UpdateKind::Always)
             .with_cmd(UpdateKind::Always)
             .with_cwd(UpdateKind::Always),
@@ -56,5 +58,24 @@ mod tests {
         let me = std::process::id() as i32;
         let found = super::snapshot().into_iter().find(|p| p.pid == me);
         assert!(found.is_some_and(|p| !p.executable.is_empty()));
+    }
+
+    /// Linux lists threads in /proc too; they aren't processes, and their ids
+    /// never get an exit of their own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_leaves_out_threads() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: gettid has no preconditions.
+            tx.send(unsafe { libc::gettid() }).unwrap();
+            let _ = done_rx.recv();
+        });
+        let tid = rx.recv().unwrap();
+        let listed = super::snapshot().iter().any(|p| p.pid == tid);
+        done_tx.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(!listed, "thread {tid} listed as a process");
     }
 }
