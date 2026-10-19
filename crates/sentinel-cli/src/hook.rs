@@ -155,7 +155,10 @@ fn render(agent: Agent, event: Option<&str>, verdict: Verdict) -> Option<Value> 
 
 fn decide(config: &Config, guard: &GlobSet, call: &Call) -> Verdict {
     let home = config.home();
-    let paths = candidates(&call.tool, &call.input, &call.cwd, home);
+    let paths: Vec<String> = candidates(&call.tool, &call.input, &call.cwd, home)
+        .into_iter()
+        .map(forward)
+        .collect();
     let touched = paths.iter().filter_map(|p| {
         let hit = config.protected(p)?;
         let reason = format!(
@@ -166,6 +169,7 @@ fn decide(config: &Config, guard: &GlobSet, call: &Call) -> Verdict {
     });
     let searched = searched_folders(&call.tool, &call.input, &call.cwd, home)
         .into_iter()
+        .map(forward)
         .filter_map(|dir| {
             let hit = config.protected_inside(&dir)?;
             let reason = format!(
@@ -222,9 +226,13 @@ const READ_ONLY_TOOLS: &[&str] = &[
 fn guarded(config_path: &Path) -> Result<GlobSet, globset::Error> {
     let mut patterns: Vec<String> = HOOK_SETTINGS.iter().map(|p| p.to_string()).collect();
     for path in std::iter::once(config_path.to_path_buf()).chain(real_path(config_path)) {
-        patterns.push(globset::escape(&path.to_string_lossy()));
+        patterns.push(globset::escape(&forward(
+            path.to_string_lossy().into_owned(),
+        )));
         if let Some(dir) = path.parent() {
-            patterns.push(globset::escape(&dir.to_string_lossy()));
+            patterns.push(globset::escape(&forward(
+                dir.to_string_lossy().into_owned(),
+            )));
         }
     }
     let mut set = GlobSetBuilder::new();
@@ -237,6 +245,15 @@ fn guarded(config_path: &Path) -> Result<GlobSet, globset::Error> {
         );
     }
     set.build()
+}
+
+/// Paths as rules and recorded accesses spell them: with `/` on Windows too.
+fn forward(path: String) -> String {
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
 }
 
 fn rank(hit: &RuleHit) -> u8 {
@@ -422,6 +439,12 @@ const SEPARATOR: &str = "\0";
 /// Split a shell command into words, removing quotes. Not a full shell
 /// parser: it only needs to surface the paths a command mentions.
 fn shell_words(command: &str) -> Vec<String> {
+    shell_words_in(command, cfg!(windows))
+}
+
+/// [`shell_words`]; on Windows a backslash separates folders instead of
+/// escaping the next character.
+fn shell_words_in(command: &str, windows: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
@@ -429,6 +452,7 @@ fn shell_words(command: &str) -> Vec<String> {
     while let Some(c) = chars.next() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
+            (_, '\\') if windows => word.push('\\'),
             (Some('"'), '\\') => word.extend(chars.next()),
             (Some(_), c) => word.push(c),
             (None, '\'' | '"') => quote = Some(c),
@@ -976,6 +1000,53 @@ mod tests {
         ] {
             let v = check(&c, &call_in(&home, tool, input.clone()));
             assert_eq!(v, Verdict::Allow, "{input}");
+        }
+    }
+
+    #[test]
+    fn backslashes_are_separators_on_windows() {
+        assert_eq!(
+            shell_words_in(r#"type C:\Users\me\.ssh\id_rsa "C:\a b\c""#, true),
+            ["type", r"C:\Users\me\.ssh\id_rsa", r"C:\a b\c"]
+        );
+        // Elsewhere a backslash escapes, as in the shell.
+        assert_eq!(
+            shell_words_in(r"cat ~/.s\sh/id_rsa", false),
+            ["cat", "~/.ssh/id_rsa"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_match_rules() {
+        let c = Config::compile(
+            sentinel_core::config::ConfigFile {
+                protect: vec![ProtectRule {
+                    name: "Keys".into(),
+                    paths: vec!["~/.ssh/**".into()],
+                    except: vec![],
+                    action: RuleAction::Block,
+                }],
+                ..Default::default()
+            },
+            r"C:\Users\me",
+        )
+        .unwrap();
+        let call = |tool: &str, input: Value| {
+            Call::from(HookInput {
+                cwd: Some(r"C:\Users\me\code".into()),
+                tool_name: tool.into(),
+                tool_input: input,
+                ..Default::default()
+            })
+        };
+        for (tool, input) in [
+            ("Read", json!({"file_path": r"C:\Users\me\.ssh\id_rsa"})),
+            ("Bash", json!({"command": r"type C:\Users\me\.ssh\id_rsa"})),
+            ("Bash", json!({"command": r"type ..\.ssh\id_rsa"})),
+        ] {
+            let v = check(&c, &call(tool, input.clone()));
+            assert!(matches!(v, Verdict::Deny(_)), "{input}: {v:?}");
         }
     }
 
