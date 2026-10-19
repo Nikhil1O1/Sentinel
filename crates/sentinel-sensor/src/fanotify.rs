@@ -11,6 +11,9 @@
 //!   unprotected name isn't seen (see the creates/deletes gap below).
 //! - With a [`Gate`], file opens are permission events too (`FAN_OPEN_PERM`):
 //!   the gate can refuse an open before it happens.
+//! - Linux reports no forks, so the first time a process shows up, the
+//!   ancestors not seen yet are reported as forks (subshells never exec or
+//!   open a file themselves).
 //! - Creates, deletes and renames need fanotify's directory-entry events
 //!   (`FAN_REPORT_DFID_NAME`, Linux 5.9+) and aren't reported yet.
 //!
@@ -25,14 +28,20 @@ use std::time::{Duration, Instant};
 
 use sentinel_model::{now_ms, AccessKind};
 
+use crate::procs::{self, Marked, Stat};
 use crate::{EventSource, Gate, SensorError, SensorEvent, SourceStats, StopHandle};
 
 /// Filesystems worth watching; pseudo filesystems (proc, sysfs, cgroup…)
 /// are skipped.
 const FS_TYPES: &[&str] = &[
     "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "bcachefs", "vfat", "exfat", "ntfs3",
-    "fuseblk", "tmpfs", "overlay", "nfs", "nfs4", "cifs", "smb3", "9p", "virtiofs",
+    "fuseblk", "tmpfs", "overlay", "nfs", "nfs4", "cifs", "smb3", "9p", "virtiofs", "squashfs",
+    "erofs", "fuse",
 ];
+
+fn watched_fs(fs_type: &str) -> bool {
+    FS_TYPES.contains(&fs_type) || fs_type.starts_with("fuse.") || fs_type == "ecryptfs"
+}
 
 /// Identical events this close together are one access reported twice.
 const DUPLICATE_WINDOW_MS: i64 = 5;
@@ -56,6 +65,8 @@ impl FanotifySource {
 
 struct Proc {
     ppid: i32,
+    /// Start time from `/proc`; 0 when it couldn't be read.
+    start: u64,
     exe: String,
     /// An exec is under way: the image and command line it started from.
     /// Cleared once `/proc` shows the new program, whose command line is then
@@ -67,15 +78,144 @@ struct Proc {
 }
 
 impl Proc {
-    fn read(pid: i32) -> Self {
+    fn new(pid: i32, stat: Stat) -> Self {
         Self {
-            ppid: read_ppid(pid).unwrap_or(0),
+            ppid: stat.ppid,
+            start: stat.start,
             exe: read_exe(pid),
             exec_from: None,
             exec_checks: 0,
         }
     }
+
+    /// A process that exited before `/proc` could be read.
+    fn gone() -> Self {
+        Self {
+            ppid: 0,
+            start: 0,
+            exe: String::new(),
+            exec_from: None,
+            exec_checks: 0,
+        }
+    }
 }
+
+/// The known process for `pid`, made current: a pid that now belongs to a
+/// newer process ends the old one, and ancestors not seen yet are reported
+/// as forks, oldest first, so the engine can follow the tree.
+fn track<'a>(
+    procs: &'a mut HashMap<i32, Proc>,
+    pid: i32,
+    sink: &mut dyn FnMut(SensorEvent),
+) -> &'a mut Proc {
+    let now = read_stat(pid);
+    if let (Some(known), Some(now)) = (procs.get(&pid), now) {
+        if known.start != now.start {
+            procs.remove(&pid);
+            sink(SensorEvent::Exit { ts: now_ms(), pid });
+        }
+    }
+    let ts = now_ms();
+    let chain = procs::unseen_ancestry(
+        pid,
+        |p| procs.contains_key(&p),
+        |p| if p == pid { now } else { read_stat(p) },
+    );
+    for (p, stat) in chain {
+        procs.insert(p, Proc::new(p, stat));
+        if stat.ppid > 0 {
+            sink(SensorEvent::Fork {
+                ts,
+                parent: stat.ppid,
+                child: p,
+            });
+        }
+    }
+    let proc = procs.entry(pid).or_insert_with(Proc::gone);
+    if let Some(now) = now {
+        proc.ppid = now.ppid;
+    }
+    proc
+}
+
+/// The new program's arguments, when `/proc` already shows them. A
+/// permission event holds the exec up, so `/proc` shows the old image; a
+/// notify event is read after the fact, when it usually shows the new one.
+/// Midway through an exec the image can be the new one while the command
+/// line is still empty; that isn't ready.
+fn exec_args_ready(
+    is_perm: bool,
+    current_exe: &str,
+    path: &str,
+    cmdline: Vec<String>,
+) -> Option<Vec<String>> {
+    (!is_perm && current_exe == path && !cmdline.is_empty()).then_some(cmdline)
+}
+
+/// What an event's mask says happened. Queued notify events for the same
+/// file and process are merged, so one can report both the open and the
+/// close after writing.
+fn kinds(mask: u64, is_dir: bool) -> Vec<AccessKind> {
+    let opened = if is_dir {
+        AccessKind::List
+    } else {
+        AccessKind::Read
+    };
+    let mut out = Vec::new();
+    if mask & (libc::FAN_OPEN | libc::FAN_OPEN_PERM) != 0 {
+        out.push(opened);
+    }
+    if mask & libc::FAN_CLOSE_WRITE != 0 {
+        out.push(AccessKind::Write);
+    }
+    if out.is_empty() {
+        out.push(opened);
+    }
+    out
+}
+
+/// Raise the soft open-file limit as far as allowed. The kernel opens a file
+/// for every event it hands over, and fails the read once the limit is hit.
+fn raise_nofile_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit fills the struct it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return 1024;
+    }
+    let wanted = limit.rlim_max.min(1 << 20);
+    if limit.rlim_cur < wanted {
+        let raised = libc::rlimit {
+            rlim_cur: wanted,
+            rlim_max: limit.rlim_max,
+        };
+        // SAFETY: setrlimit reads the struct it is given.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+            limit.rlim_cur = wanted;
+        }
+    }
+    limit.rlim_cur
+}
+
+/// Size of the read buffer: no more events per read than half the open-file
+/// limit, since each needs a descriptor.
+fn read_buffer_len(nofile: u64) -> usize {
+    let event = std::mem::size_of::<libc::fanotify_event_metadata>();
+    ((nofile / 2) as usize)
+        .saturating_mul(event)
+        .clamp(4096, 64 * 1024)
+}
+
+/// Whether a failed `read` means the group itself is unusable. Anything else
+/// (no descriptor available, permission denied on one file) cost one event.
+fn read_error_is_fatal(errno: Option<i32>) -> bool {
+    errno.is_none_or(|e| matches!(e, libc::EBADF | libc::EINVAL | libc::EFAULT))
+}
+
+/// Read errors in a row before giving up.
+const MAX_READ_ERRORS: u32 = 10_000;
 
 /// Re-reads of `/proc` after an exec before giving up on seeing a change.
 const MAX_EXEC_CHECKS: u8 = 32;
@@ -102,8 +242,8 @@ impl EventSource for FanotifySource {
             (true, false) => libc::FAN_OPEN_EXEC_PERM | libc::FAN_OPEN,
             (false, _) => libc::FAN_OPEN_EXEC | libc::FAN_OPEN,
         };
-        let marked = mark_filesystems(&fd, mask)?;
-        if marked == 0 {
+        let mut marked = Marked::default();
+        if mark_new_mounts(&fd, mask, &mut marked)? == 0 {
             return Err(SensorError::Unsupported("fanotify on these filesystems"));
         }
 
@@ -111,10 +251,15 @@ impl EventSource for FanotifySource {
         let mut stats = SourceStats::default();
         // Every running process, so ones that exit without touching a file
         // still get an Exit.
-        let mut procs: HashMap<i32, Proc> =
-            running_pids().map(|pid| (pid, Proc::read(pid))).collect();
+        let mut procs: HashMap<i32, Proc> = running_pids()
+            .filter_map(|pid| Some((pid, Proc::new(pid, read_stat(pid)?))))
+            .collect();
         let mut last_sweep = Instant::now();
-        let mut buf = vec![0u8; 64 * 1024];
+        // Polling this file reports a change to the mount table the moment it
+        // happens (a USB disk, a bind mount, a container's volume).
+        let mounts_file = std::fs::File::open("/proc/self/mountinfo").ok();
+        let mut buf = vec![0u8; read_buffer_len(raise_nofile_limit())];
+        let mut read_errors = 0u32;
         // Overlay filesystems can report one access twice in a row; the
         // repeat gets the same answer as the first.
         let mut last: Option<(i32, u64, String, i64, bool)> = None;
@@ -122,15 +267,25 @@ impl EventSource for FanotifySource {
         while !self.stopped.load(Ordering::SeqCst) {
             if last_sweep.elapsed() >= SWEEP_EVERY {
                 sweep(&mut procs, sink);
+                // Filesystems mounted since the last look.
+                let _ = mark_new_mounts(&fd, mask, &mut marked);
                 last_sweep = Instant::now();
             }
-            let mut pfd = libc::pollfd {
-                fd: fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one valid pollfd.
-            let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
+            let mut pfds = [
+                libc::pollfd {
+                    fd: fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    // A negative fd is ignored by poll.
+                    fd: mounts_file.as_ref().map_or(-1, |f| f.as_raw_fd()),
+                    events: libc::POLLPRI,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: two valid pollfds.
+            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 500) };
             if ready < 0 {
                 let e = std::io::Error::last_os_error();
                 if e.kind() == std::io::ErrorKind::Interrupted {
@@ -138,7 +293,10 @@ impl EventSource for FanotifySource {
                 }
                 return Err(e.into());
             }
-            if ready == 0 {
+            if pfds[1].revents & (libc::POLLPRI | libc::POLLERR) != 0 {
+                let _ = mark_new_mounts(&fd, mask, &mut marked);
+            }
+            if pfds[0].revents == 0 {
                 continue;
             }
             // SAFETY: buf is valid for buf.len() bytes.
@@ -151,8 +309,21 @@ impl EventSource for FanotifySource {
                 ) {
                     continue;
                 }
-                return Err(e.into());
+                read_errors += 1;
+                if read_error_is_fatal(e.raw_os_error()) || read_errors > MAX_READ_ERRORS {
+                    return Err(e.into());
+                }
+                // The kernel has already dropped the event it couldn't open
+                // a descriptor for (answering a permission event with a
+                // denial), so reading on is safe.
+                stats.unparsed += 1;
+                on_unparsed(&format!(
+                    "fanotify read failed ({e}); an access was not seen"
+                ));
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
             }
+            read_errors = 0;
             let mut offset = 0usize;
             let n = n as usize;
             let header = std::mem::size_of::<libc::fanotify_event_metadata>();
@@ -199,12 +370,23 @@ impl EventSource for FanotifySource {
                     // The kernel also reports the ELF interpreter it loads
                     // for the new program; that isn't the program.
                     let loader = is_loader(&path);
-                    let proc = procs.entry(pid).or_insert_with(|| Proc::read(pid));
+                    let proc = track(&mut procs, pid, sink);
+                    let mut args = Vec::new();
                     if !loader {
-                        // /proc still shows the old image and arguments.
-                        proc.ppid = read_ppid(pid).unwrap_or(proc.ppid);
-                        proc.exec_from = Some((read_exe(pid), read_cmdline(pid)));
-                        proc.exec_checks = 0;
+                        let shown = read_exe(pid);
+                        let cmdline = read_cmdline(pid);
+                        match exec_args_ready(is_perm, &shown, &path, cmdline.clone()) {
+                            Some(ready) => {
+                                proc.exec_from = None;
+                                args = ready;
+                            }
+                            None => {
+                                // /proc still shows the old image or arguments;
+                                // the next event of this process will show the new.
+                                proc.exec_from = Some((shown, cmdline));
+                                proc.exec_checks = 0;
+                            }
+                        }
                         proc.exe = path.clone();
                     }
                     let ppid = proc.ppid;
@@ -219,14 +401,14 @@ impl EventSource for FanotifySource {
                             pid,
                             ppid,
                             executable: path,
-                            args: Vec::new(),
+                            args,
                             cwd: read_cwd(pid),
                         });
                     }
                     continue;
                 }
 
-                let proc = procs.entry(pid).or_insert_with(|| Proc::read(pid));
+                let proc = track(&mut procs, pid, sink);
                 // Once /proc shows the new program, report its command line,
                 // which agent detection may need (`node …/codex.js`).
                 if let Some((old_exe, old_args)) = &proc.exec_from {
@@ -250,29 +432,31 @@ impl EventSource for FanotifySource {
                         proc.exec_from = None;
                     }
                 }
-                let kind = if meta.mask & libc::FAN_CLOSE_WRITE != 0 {
-                    AccessKind::Write
-                } else if is_dir {
-                    AccessKind::List
-                } else {
-                    AccessKind::Read
-                };
-                let mut event = SensorEvent::File {
-                    ts,
-                    pid,
-                    ppid: proc.ppid,
-                    executable: proc.exe.clone(),
-                    kind,
-                    path: path.clone(),
-                    to_path: None,
-                    is_dir,
-                    refused: false,
-                };
+                let mut events: Vec<SensorEvent> = kinds(meta.mask, is_dir)
+                    .into_iter()
+                    .map(|kind| SensorEvent::File {
+                        ts,
+                        pid,
+                        ppid: proc.ppid,
+                        executable: proc.exe.clone(),
+                        kind,
+                        path: path.clone(),
+                        to_path: None,
+                        is_dir,
+                        refused: false,
+                    })
+                    .collect();
                 let mut allow = true;
                 if meta.mask & libc::FAN_OPEN_PERM != 0 {
-                    allow = self.gate.as_ref().is_none_or(|g| g(&event));
-                    if let SensorEvent::File { refused, .. } = &mut event {
-                        *refused = !allow;
+                    // Permission events are never merged: one event, one kind.
+                    allow = self
+                        .gate
+                        .as_ref()
+                        .is_none_or(|g| events.first().is_none_or(|e| g(e)));
+                    for event in &mut events {
+                        if let SensorEvent::File { refused, .. } = event {
+                            *refused = !allow;
+                        }
                     }
                 }
                 // Answer before handing the event on, so the waiting process
@@ -281,8 +465,10 @@ impl EventSource for FanotifySource {
                     respond(&fd, &event_fd, allow);
                 }
                 last = Some((pid, meta.mask, path, ts, allow));
-                stats.events += 1;
-                sink(event);
+                for event in events {
+                    stats.events += 1;
+                    sink(event);
+                }
             }
         }
         Ok(stats)
@@ -295,21 +481,24 @@ impl EventSource for FanotifySource {
 }
 
 fn init() -> Result<OwnedFd, SensorError> {
-    // SAFETY: plain syscall; the result is checked.
-    let raw = unsafe {
-        libc::fanotify_init(
-            libc::FAN_CLASS_CONTENT | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK,
-            (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC) as u32,
-        )
-    };
-    if raw < 0 {
-        return Err(SensorError::Spawn {
-            program: "fanotify".into(),
-            source: std::io::Error::last_os_error(),
-        });
+    let base = libc::FAN_CLASS_CONTENT | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK;
+    let event_flags = (libc::O_RDONLY | libc::O_LARGEFILE | libc::O_CLOEXEC) as u32;
+    let mut failure = None;
+    // With the default queue of 16,384 events the kernel drops new ones when
+    // it fills, and a dropped permission event counts as allowed.
+    for flags in [base | libc::FAN_UNLIMITED_QUEUE, base] {
+        // SAFETY: plain syscall; the result is checked.
+        let raw = unsafe { libc::fanotify_init(flags, event_flags) };
+        if raw >= 0 {
+            // SAFETY: fanotify_init returned a fresh fd.
+            return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+        }
+        failure = Some(std::io::Error::last_os_error());
     }
-    // SAFETY: fanotify_init returned a fresh fd.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+    Err(SensorError::Spawn {
+        program: "fanotify".into(),
+        source: failure.unwrap_or_else(std::io::Error::last_os_error),
+    })
 }
 
 /// Whether the kernel was built with permission events: some (e.g. Docker
@@ -335,17 +524,15 @@ fn perm_events_supported(fd: &OwnedFd) -> bool {
     true
 }
 
-/// Mark each local filesystem once (by its first mount point), falling back
-/// to a mount mark where filesystem marks aren't allowed (some overlays).
-fn mark_filesystems(fd: &OwnedFd, mask: u64) -> Result<usize, SensorError> {
+/// Mark the watched filesystems that aren't marked yet, each once (by its
+/// first mount point), falling back to a mount mark where filesystem marks
+/// aren't allowed (some overlays). Returns how many were marked now.
+fn mark_new_mounts(fd: &OwnedFd, mask: u64, marked: &mut Marked) -> std::io::Result<usize> {
     let info = std::fs::read_to_string("/proc/self/mountinfo")?;
-    let mut seen = std::collections::HashSet::new();
-    let mut marked = 0;
-    for (device, mount_point, fs_type) in info.lines().filter_map(parse_mountinfo) {
-        let watched = FS_TYPES.contains(&fs_type.as_str())
-            || fs_type.starts_with("fuse.")
-            || fs_type == "ecryptfs";
-        if !watched || !seen.insert(device) {
+    let mut count = 0;
+    for (device, mount_point, fs_type) in procs::unmarked_mounts(&info, marked, watched_fs) {
+        // An earlier mount of this device in this pass may have covered it.
+        if marked.covers(&device, &mount_point) {
             continue;
         }
         let Ok(path) = CString::new(mount_point.clone()) else {
@@ -363,49 +550,22 @@ fn mark_filesystems(fd: &OwnedFd, mask: u64) -> Result<usize, SensorError> {
                 )
             }
         };
-        if mark(libc::FAN_MARK_FILESYSTEM) == 0 || mark(libc::FAN_MARK_MOUNT) == 0 {
-            marked += 1;
+        if mark(libc::FAN_MARK_FILESYSTEM) == 0 {
+            marked.filesystem(&device);
+            count += 1;
+        } else if mark(libc::FAN_MARK_MOUNT) == 0 {
+            marked.mount(&device, &mount_point);
+            count += 1;
         } else {
             eprintln!(
                 "sentinel: not watching {mount_point} ({fs_type}): {}",
                 std::io::Error::last_os_error()
             );
+            // Not worth retrying on every look.
+            marked.mount(&device, &mount_point);
         }
     }
-    Ok(marked)
-}
-
-/// (major:minor, mount point, filesystem type) from one mountinfo line.
-fn parse_mountinfo(line: &str) -> Option<(String, String, String)> {
-    let (left, right) = line.split_once(" - ")?;
-    let fields: Vec<&str> = left.split(' ').collect();
-    let device = fields.get(2)?.to_string();
-    let mount_point = unescape_octal(fields.get(4)?);
-    let fs_type = right.split(' ').next()?.to_string();
-    Some((device, mount_point, fs_type))
-}
-
-/// mountinfo escapes space, tab, newline and backslash as `\NNN`.
-fn unescape_octal(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4]
-                .iter()
-                .all(|b| (b'0'..=b'7').contains(b))
-        {
-            let v = (bytes[i + 1] - b'0') * 64 + (bytes[i + 2] - b'0') * 8 + (bytes[i + 3] - b'0');
-            out.push(v);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    Ok(count)
 }
 
 fn respond(fd: &OwnedFd, event_fd: &OwnedFd, allow: bool) {
@@ -449,16 +609,11 @@ fn is_dir(fd: &OwnedFd) -> bool {
     }
 }
 
-/// Parent pid from /proc/<pid>/stat. The command name in field 2 can hold
-/// spaces and parentheses, so parsing starts after the last `)`.
-fn read_ppid(pid: i32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    parse_ppid(&stat)
-}
-
-fn parse_ppid(stat: &str) -> Option<i32> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(1)?.parse().ok()
+/// Parent pid and start time from /proc/<pid>/stat. The command name can
+/// hold bytes that aren't UTF-8.
+fn read_stat(pid: i32) -> Option<Stat> {
+    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    procs::parse_stat(&String::from_utf8_lossy(&raw))
 }
 
 fn read_exe(pid: i32) -> String {
@@ -502,11 +657,12 @@ fn read_cmdline(pid: i32) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// End the processes that are gone, or whose pid now belongs to a newer one.
 fn sweep(procs: &mut HashMap<i32, Proc>, sink: &mut dyn FnMut(SensorEvent)) {
     let gone: Vec<i32> = procs
-        .keys()
-        .copied()
-        .filter(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists())
+        .iter()
+        .filter(|(pid, p)| read_stat(**pid).is_none_or(|now| now.start != p.start))
+        .map(|(pid, _)| *pid)
         .collect();
     let ts = now_ms();
     for pid in gone {
@@ -520,16 +676,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mountinfo_lines() {
-        let line = r"36 35 98:0 / /mnt/my\040disk rw,noatime master:1 - ext4 /dev/sda1 rw";
-        assert_eq!(
-            parse_mountinfo(line),
-            Some(("98:0".into(), "/mnt/my disk".into(), "ext4".into()))
-        );
-        assert_eq!(parse_mountinfo("garbage"), None);
-    }
-
-    #[test]
     fn loader_paths() {
         assert!(is_loader(
             "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
@@ -540,8 +686,88 @@ mod tests {
     }
 
     #[test]
-    fn ppid_after_tricky_comm() {
-        assert_eq!(parse_ppid("42 (a) b (c)) S 7 42 42 0 -1"), Some(7));
-        assert_eq!(parse_ppid("nonsense"), None);
+    fn merged_notify_events_report_both_the_read_and_the_write() {
+        let both = libc::FAN_OPEN | libc::FAN_CLOSE_WRITE;
+        assert_eq!(kinds(both, false), [AccessKind::Read, AccessKind::Write]);
+        assert_eq!(kinds(libc::FAN_CLOSE_WRITE, false), [AccessKind::Write]);
+        assert_eq!(kinds(libc::FAN_OPEN, false), [AccessKind::Read]);
+        assert_eq!(kinds(libc::FAN_OPEN, true), [AccessKind::List]);
+        assert_eq!(kinds(libc::FAN_OPEN_PERM, false), [AccessKind::Read]);
+    }
+
+    #[test]
+    fn notify_execs_have_their_arguments_when_proc_shows_the_new_image() {
+        let cat = || vec!["cat".to_string(), "f".to_string()];
+        assert_eq!(
+            exec_args_ready(false, "/bin/cat", "/bin/cat", cat()),
+            Some(cat())
+        );
+        assert_eq!(exec_args_ready(false, "/bin/bash", "/bin/cat", cat()), None);
+        // Midway through the exec: the new image, but no command line yet.
+        assert_eq!(exec_args_ready(false, "/bin/cat", "/bin/cat", vec![]), None);
+        // A permission event holds the exec up: /proc is still the old image,
+        // even when it is the same program.
+        assert_eq!(exec_args_ready(true, "/bin/cat", "/bin/cat", cat()), None);
+    }
+
+    #[test]
+    fn a_read_never_asks_for_more_descriptors_than_are_free() {
+        let event = std::mem::size_of::<libc::fanotify_event_metadata>();
+        assert!(read_buffer_len(1024) / event <= 512);
+        assert_eq!(read_buffer_len(1 << 20), 64 * 1024);
+        assert_eq!(read_buffer_len(10), 4096);
+    }
+
+    #[test]
+    fn only_a_broken_group_stops_the_sensor() {
+        for errno in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::EACCES,
+            libc::EPERM,
+            libc::ETXTBSY,
+        ] {
+            assert!(!read_error_is_fatal(Some(errno)), "errno {errno}");
+        }
+        for errno in [libc::EBADF, libc::EINVAL, libc::EFAULT] {
+            assert!(read_error_is_fatal(Some(errno)), "errno {errno}");
+        }
+        assert!(read_error_is_fatal(None));
+    }
+
+    #[test]
+    fn the_open_file_limit_is_raised_as_far_as_allowed() {
+        let limit = raise_nofile_limit();
+        assert!(limit >= 256);
+        assert_eq!(raise_nofile_limit(), limit, "raising twice changes nothing");
+    }
+
+    #[test]
+    fn a_group_can_be_created_by_root() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        assert!(init().is_ok());
+    }
+
+    #[test]
+    fn this_process_is_tracked_with_its_parent_and_forks_are_reported() {
+        let me = std::process::id() as i32;
+        let mut procs = HashMap::new();
+        let mut forks = Vec::new();
+        let ppid = track(&mut procs, me, &mut |e| forks.push(e)).ppid;
+        assert!(ppid > 0);
+        assert!(forks.iter().any(
+            |e| matches!(e, SensorEvent::Fork { parent, child, .. } if *parent == ppid && *child == me)
+        ));
+        // Known now: nothing more is reported.
+        forks.clear();
+        track(&mut procs, me, &mut |e| forks.push(e));
+        assert!(forks.is_empty());
+        // A pid recorded with another start time is a reused pid.
+        procs.get_mut(&me).unwrap().start += 1;
+        track(&mut procs, me, &mut |e| forks.push(e));
+        assert!(matches!(forks.first(), Some(SensorEvent::Exit { pid, .. }) if *pid == me));
     }
 }

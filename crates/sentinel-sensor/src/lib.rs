@@ -10,6 +10,7 @@ pub mod eslogger;
 mod etw;
 #[cfg(target_os = "linux")]
 mod fanotify;
+mod procs;
 mod snapshot;
 mod winpath;
 
