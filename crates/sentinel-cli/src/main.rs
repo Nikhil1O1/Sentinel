@@ -293,14 +293,32 @@ fn watch(
     hub.publish(&seeded);
     warn_if_inside_session(&hub, &running);
 
+    // An agent launched between that snapshot and the source going live is
+    // in neither, so look again once the first event arrives. Not on the
+    // sensor thread, which may be holding up a gated open.
+    let (live_tx, live_rx) = std::sync::mpsc::channel::<()>();
+    let late_hub = Arc::clone(&hub);
+    std::thread::spawn(move || {
+        if live_rx.recv().is_ok() {
+            late_hub.seed_late(&sentinel_sensor::snapshot());
+        }
+    });
+
     let stop = source.stop_handle();
     let sensor_hub = Arc::clone(&hub);
     let sensor = std::thread::spawn(move || {
         sensor_hub.set_watching(true, None);
+        let mut live_tx = Some(live_tx);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            source.run(&mut |e| sensor_hub.handle(&e), &mut |_| {
-                sensor_hub.count_unparsed()
-            })
+            source.run(
+                &mut |e| {
+                    sensor_hub.handle(&e);
+                    if let Some(tx) = live_tx.take() {
+                        let _ = tx.send(());
+                    }
+                },
+                &mut |_| sensor_hub.count_unparsed(),
+            )
         }));
         let message = match &result {
             Ok(Ok(_)) => "event source ended".to_string(),

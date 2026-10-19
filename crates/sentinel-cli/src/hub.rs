@@ -16,7 +16,7 @@ use sentinel_core::freeze::{self, Signal};
 use sentinel_core::journal::Journal;
 use sentinel_core::{Engine, FreezeRequest};
 use sentinel_model::{now_ms, LiveEvent, RuleAction, SessionId};
-use sentinel_sensor::SensorEvent;
+use sentinel_sensor::{RunningProcess, SensorEvent};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -204,6 +204,28 @@ impl Hub {
     pub fn publish(&self, events: &[LiveEvent]) {
         let _engine = self.engine();
         self.publish_locked(events);
+    }
+
+    /// Seed from a snapshot taken once the source is live, for agents that
+    /// started while it was starting up. A listed process may have exited,
+    /// and had its exit handled, before this runs; those are ended again.
+    pub fn seed_late(&self, running: &[RunningProcess]) {
+        let seeded = {
+            let mut engine = self.engine();
+            let seeded = engine.seed(running);
+            self.publish_locked(&seeded);
+            seeded
+        };
+        for event in &seeded {
+            if let LiveEvent::ProcessStarted(p) = event {
+                if !same_process(p.pid, p.started_at) {
+                    self.handle(&SensorEvent::Exit {
+                        ts: now_ms(),
+                        pid: p.pid,
+                    });
+                }
+            }
+        }
     }
 
     fn publish_locked(&self, events: &[LiveEvent]) {
@@ -547,6 +569,42 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn late_seeding_adds_running_processes_but_not_exited_ones() {
+        let mut agent = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        gone.wait().unwrap();
+        let (a, g) = (agent.id() as i32, gone.id() as i32);
+        let h = hub(false);
+        h.handle(&exec(a, 1, "/usr/local/bin/claude"));
+        // The snapshot listed `g`, but it exited (and its exit was handled)
+        // before the snapshot was seeded.
+        let listed = |pid| RunningProcess {
+            pid,
+            ppid: a,
+            executable: "/bin/sleep".into(),
+            args: vec![],
+            cwd: None,
+            started_at: now_ms() - 1_000,
+        };
+        h.seed_late(&[listed(g)]);
+        assert_eq!(h.engine().session_of(g), None);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let c = child.id() as i32;
+        h.seed_late(&[listed(c)]);
+        assert!(h.engine().session_of(c).is_some());
+        agent.kill().unwrap();
+        child.kill().unwrap();
+        let _ = agent.wait();
+        let _ = child.wait();
     }
 
     #[test]
