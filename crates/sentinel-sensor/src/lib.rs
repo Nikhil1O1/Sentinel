@@ -104,6 +104,7 @@ pub fn read_eslogger_lines(
     let mut stats = SourceStats::default();
     let mut reader = reader;
     let mut buf = Vec::with_capacity(4096);
+    let mut last_seq: Option<u64> = None;
     loop {
         buf.clear();
         if reader.read_until(b'\n', &mut buf)? == 0 {
@@ -117,8 +118,19 @@ pub fn read_eslogger_lines(
             continue;
         }
         stats.lines += 1;
-        match eslogger::parse_line(line) {
-            Ok(events) => {
+        match eslogger::parse_message(line) {
+            Ok((seq, events)) => {
+                // A lower number is a new eslogger counting from zero.
+                if let (Some(last), Some(seq)) = (last_seq, seq) {
+                    if seq > last + 1 {
+                        let lost = seq - last - 1;
+                        stats.unparsed += lost;
+                        on_unparsed(&format!(
+                            "{lost} Endpoint Security events dropped: Sentinel fell behind"
+                        ));
+                    }
+                }
+                last_seq = seq.or(last_seq);
                 stats.events += events.len() as u64;
                 events.into_iter().for_each(&mut sink);
             }

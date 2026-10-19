@@ -31,6 +31,9 @@ pub enum ParseError {
 struct Message {
     #[serde(default)]
     time: Option<String>,
+    /// Counts every message sent to this eslogger; a gap means dropped ones.
+    #[serde(default)]
+    global_seq_num: Option<u64>,
     process: Process,
     event: Event,
 }
@@ -190,7 +193,13 @@ fn join(dir: &str, name: &str) -> String {
 /// Parse one JSON line. Returns no events for event types Sentinel doesn't
 /// use, and two for a read-write open.
 pub fn parse_line(line: &str) -> Result<Vec<SensorEvent>, ParseError> {
+    parse_message(line).map(|(_, events)| events)
+}
+
+/// [`parse_line`], plus the message's `global_seq_num`.
+pub(crate) fn parse_message(line: &str) -> Result<(Option<u64>, Vec<SensorEvent>), ParseError> {
     let msg: Message = serde_json::from_str(line)?;
+    let seq = msg.global_seq_num;
     let ts = parse_time(msg.time.as_deref());
     let pid = msg.process.audit_token.pid;
     let ppid = msg.process.ppid;
@@ -273,12 +282,13 @@ pub fn parse_line(line: &str) -> Result<Vec<SensorEvent>, ParseError> {
     } else {
         vec![]
     };
-    Ok(events)
+    Ok((seq, events))
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) mod live {
     use std::io::{BufReader, Read};
+    use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -328,8 +338,12 @@ pub(crate) mod live {
             sink: &mut dyn FnMut(SensorEvent),
             on_unparsed: &mut dyn FnMut(&str),
         ) -> Result<SourceStats, SensorError> {
+            // eslogger drops events from its whole process group after they
+            // are numbered, so sharing Sentinel's group would hide anything
+            // started in it and make sequence gaps look like lost events.
             let mut child = Command::new(&self.program)
                 .args(ESLOGGER_EVENTS)
+                .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -718,6 +732,37 @@ mod tests {
         assert_eq!(
             kinds_and_paths(&exchange),
             [(AccessKind::Write, "/p/a"), (AccessKind::Write, "/p/b")]
+        );
+    }
+
+    /// Endpoint Security drops messages when Sentinel falls behind; a gap
+    /// in `global_seq_num` is the only sign.
+    #[test]
+    fn gaps_in_the_sequence_are_reported_as_dropped() {
+        let with_seq = |seq: u64| {
+            line(10, 1, "/bin/cat", r#"{"exit":{"stat":0}}"#).replacen(
+                '{',
+                &format!(r#"{{"global_seq_num":{seq},"#),
+                1,
+            )
+        };
+        // A restarted eslogger counts from zero again; that is not a drop.
+        let input = [1, 2, 5, 0, 1].map(with_seq).join("\n")
+            + "\n"
+            + &line(10, 1, "/bin/cat", r#"{"exit":{"stat":0}}"#);
+        let mut events = 0;
+        let mut reports = Vec::new();
+        let stats = crate::read_eslogger_lines(
+            input.as_bytes(),
+            |_| events += 1,
+            |m| reports.push(m.to_string()),
+        )
+        .unwrap();
+        assert_eq!(events, 6);
+        assert_eq!(stats.unparsed, 2);
+        assert_eq!(
+            reports,
+            ["2 Endpoint Security events dropped: Sentinel fell behind"]
         );
     }
 
