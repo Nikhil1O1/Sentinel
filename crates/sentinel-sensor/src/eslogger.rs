@@ -823,3 +823,66 @@ mod tests {
         assert!(finished, "run kept going after stop");
     }
 }
+
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    const SAMPLE: &str = r#"{"schema_version":1,"global_seq_num":7,"time":"2026-10-12T10:04:05.123456789Z","event_type":0,"process":{"audit_token":{"pid":10,"pidversion":3},"ppid":1,"executable":{"path":"/bin/cat","path_truncated":false}},"event":{"open":{"fflag":1,"file":{"path":"/p/.env","path_truncated":false,"stat":{"st_mode":33188}}}}}"#;
+
+    /// Arbitrary JSON, as deep as a message could plausibly be.
+    fn json() -> impl Strategy<Value = serde_json::Value> {
+        let leaf = prop_oneof![
+            Just(serde_json::Value::Null),
+            any::<bool>().prop_map(serde_json::Value::from),
+            any::<i64>().prop_map(serde_json::Value::from),
+            any::<f64>().prop_map(|f| serde_json::json!(f)),
+            any::<String>().prop_map(serde_json::Value::from),
+        ];
+        leaf.prop_recursive(4, 48, 6, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..5).prop_map(serde_json::Value::from),
+                proptest::collection::hash_map("[a-z_]{1,12}", inner, 0..5)
+                    .prop_map(|m| serde_json::Value::Object(m.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1000))]
+
+        #[test]
+        fn nothing_panics_on_any_text(line in any::<String>()) {
+            let _ = parse_line(&line);
+        }
+
+        #[test]
+        fn nothing_panics_on_any_json(value in json()) {
+            let _ = parse_line(&value.to_string());
+        }
+
+        #[test]
+        fn the_sample_parses_and_a_damaged_one_never_panics(
+            at in 0..SAMPLE.len(),
+            len in 0usize..40,
+            insert in "[ -~]{0,12}",
+        ) {
+            prop_assert_eq!(parse_line(SAMPLE).unwrap().len(), 1);
+            let mut bytes = SAMPLE.as_bytes().to_vec();
+            let end = (at + len).min(bytes.len());
+            bytes.splice(at..end, insert.bytes());
+            if let Ok(text) = String::from_utf8(bytes) {
+                let _ = parse_line(&text);
+            }
+        }
+
+        #[test]
+        fn a_stream_of_any_bytes_is_read_to_the_end(bytes in proptest::collection::vec(any::<u8>(), 0..400)) {
+            let mut seen = Vec::new();
+            let stats = crate::read_eslogger_lines(std::io::Cursor::new(bytes), |e| seen.push(e), |_| {})
+                .expect("an in-memory reader can't fail");
+            prop_assert_eq!(stats.events, seen.len() as u64);
+        }
+    }
+}

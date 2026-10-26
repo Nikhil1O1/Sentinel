@@ -24,7 +24,7 @@ sentinel-sensor = { path = "../sentinel-sensor" }
 serde.workspace = true
 serde_json.workspace = true
 sysinfo = { version = "0.36.1", default-features = false, features = ["system"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "signal", "time", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 uuid.workspace = true
 
@@ -37,3 +37,4 @@ windows-sys = { version = "0.59", features = ["Win32_NetworkManagement_IpHelper"
 [dev-dependencies]
 tempfile = "3.27.0"
 tower = { version = "0.5", features = ["util"] }
+proptest = { version = "1", default-features = false, features = ["std"] }

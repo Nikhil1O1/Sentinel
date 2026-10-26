@@ -32,13 +32,51 @@ pub struct ConfigFile {
     /// extending them.
     #[serde(default)]
     pub replace_defaults: bool,
+    /// `strict` pauses a session that touches the most sensitive built-in
+    /// paths (SSH keys, `.env` files, private keys, cloud credentials) or
+    /// runs a file it just downloaded, instead of only alerting. Rules of
+    /// your own keep the action you give them. With `replace_defaults` there
+    /// are no built-in paths left, so it only affects downloaded code.
+    #[serde(default)]
+    pub preset: Preset,
     #[serde(default, rename = "agent")]
     pub agents: Vec<AgentRule>,
     #[serde(default, rename = "protect")]
     pub protect: Vec<ProtectRule>,
     #[serde(default)]
     pub ignore: Vec<String>,
+    #[serde(default)]
+    pub network: NetworkConfig,
 }
+
+/// What an agent started with `sentinel run` may reach.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    /// Hosts that always pass, added to the built-in ones (`*.example.com`
+    /// matches subdomains).
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+/// How hard the built-in rules act.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preset {
+    /// Built-in rules only alert.
+    #[default]
+    Standard,
+    /// The sensitive built-in rules pause the session.
+    Strict,
+}
+
+/// Built-in rules that `strict` raises from alert to pause.
+const STRICT_RULES: &[&str] = &[
+    "SSH keys",
+    "Environment files",
+    "Private keys",
+    "Cloud credentials",
+];
 
 /// A program that starts an AI session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,6 +294,7 @@ pub struct Config {
     agents: Vec<CompiledAgent>,
     protect: Vec<CompiledProtect>,
     ignore: GlobSet,
+    download_run: RuleAction,
 }
 
 struct CompiledAgent {
@@ -306,14 +345,24 @@ impl Config {
         } else {
             (default_agents(), default_protect(), default_ignore())
         };
+        if file.preset == Preset::Strict {
+            for rule in protect
+                .iter_mut()
+                .filter(|r| STRICT_RULES.contains(&r.name.as_str()))
+            {
+                rule.action = RuleAction::Pause;
+            }
+        }
         agents.extend(file.agents.iter().cloned());
         protect.extend(file.protect.iter().cloned());
         ignore.extend(file.ignore.iter().cloned());
         let effective = ConfigFile {
             replace_defaults: file.replace_defaults,
+            preset: file.preset,
             agents: agents.clone(),
             protect: protect.clone(),
             ignore: ignore.clone(),
+            network: file.network.clone(),
         };
 
         let agents = agents
@@ -346,6 +395,10 @@ impl Config {
             })
             .collect::<Result<_, ConfigError>>()?;
         let ignore = glob_set("ignore", &ignore, &home)?;
+        let download_run = match file.preset {
+            Preset::Standard => RuleAction::Alert,
+            Preset::Strict => RuleAction::Pause,
+        };
         Ok(Self {
             file,
             effective,
@@ -353,11 +406,17 @@ impl Config {
             agents,
             protect,
             ignore,
+            download_run,
         })
     }
 
     pub fn home(&self) -> &str {
         &self.home
+    }
+
+    /// What running a file the same session just downloaded does.
+    pub fn download_run_action(&self) -> RuleAction {
+        self.download_run
     }
 
     /// Does this exec start an agent?
@@ -424,13 +483,47 @@ impl Config {
             })
     }
 
+    /// Hosts the config adds to the built-in always-pass list.
+    pub fn network_allow(&self) -> &[String] {
+        &self.effective.network.allow
+    }
+
+    /// The folders and files a sandbox has to refuse to enforce the `block`
+    /// rules, and the files inside them it must still allow (`except`
+    /// entries that name one file). Only rules covering a whole folder or
+    /// file can be expressed this way; a pattern like `**/.env` or
+    /// `~/work/**/key` is left to the watcher and the hooks.
+    pub fn block_paths(&self) -> BlockPaths {
+        let mut out = BlockPaths::default();
+        for rule in self
+            .effective
+            .protect
+            .iter()
+            .filter(|r| r.action == RuleAction::Block)
+        {
+            let roots = rule.paths.iter().filter_map(|p| subtree_root(p));
+            for root in roots {
+                for path in expand(&root, &self.home) {
+                    push_new(&mut out.deny, path);
+                }
+            }
+            let excepts = rule.except.iter().filter_map(|p| subtree_root(p));
+            for except in excepts {
+                for path in expand(&except, &self.home) {
+                    push_new(&mut out.allow, path);
+                }
+            }
+        }
+        out
+    }
+
     /// Noise that isn't recorded (unless it's also protected).
     pub fn ignored(&self, path: &str) -> bool {
         self.ignore.is_match(path)
     }
 }
 
-fn strictness(action: RuleAction) -> u8 {
+pub fn strictness(action: RuleAction) -> u8 {
     match action {
         RuleAction::Alert => 0,
         RuleAction::Pause => 1,
@@ -452,6 +545,27 @@ fn basename(path: &str) -> &str {
 /// macOS reports for `/tmp`, `/var` and `/etc`.
 /// The part of a pattern before its first wildcard, cut back to a whole
 /// path component: `/home/me/.ssh/**` -> `/home/me/.ssh`.
+/// What a sandbox must refuse (`deny`) and still allow inside it (`allow`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BlockPaths {
+    pub deny: Vec<String>,
+    pub allow: Vec<String>,
+}
+
+fn push_new(list: &mut Vec<String>, path: String) {
+    if !list.contains(&path) {
+        list.push(path);
+    }
+}
+
+/// The folder or file a pattern covers entirely: `~/.ssh/**` and `~/.ssh` are
+/// `~/.ssh`, `~/work/**/key` and `**/.env` are none.
+fn subtree_root(pattern: &str) -> Option<String> {
+    let base = pattern.strip_suffix("/**").unwrap_or(pattern);
+    let base = base.trim_end_matches('/');
+    (!base.is_empty() && !base.contains(['*', '?', '[', '{'])).then(|| base.to_string())
+}
+
 fn fixed_root(pattern: &str) -> Option<String> {
     let fixed = match pattern.find(['*', '?', '[', '{']) {
         Some(i) => &pattern[..pattern[..i].rfind('/')?],
@@ -531,6 +645,42 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn load_reads_a_file_and_falls_back_to_defaults_when_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let missing = Config::load(&path, HOME).unwrap();
+        assert_eq!(missing.effective.protect, config().effective.protect);
+
+        std::fs::write(
+            &path,
+            "[[protect]]\nname = \"Clients\"\npaths = [\"~/clients/**\"]\naction = \"pause\"\n",
+        )
+        .unwrap();
+        let loaded = Config::load(&path, HOME).unwrap();
+        let hit = loaded.protected("/Users/me/clients/acme").unwrap();
+        assert_eq!(
+            (hit.rule.as_str(), hit.action),
+            ("Clients", RuleAction::Pause)
+        );
+    }
+
+    #[test]
+    fn load_reports_bad_toml_and_unreadable_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "protect = [[[").unwrap();
+        assert!(matches!(
+            Config::load(&path, HOME),
+            Err(ConfigError::Toml(_))
+        ));
+        // A directory where the file should be is a read error, not "missing".
+        assert!(matches!(
+            Config::load(dir.path(), HOME),
+            Err(ConfigError::Read { .. })
+        ));
     }
 
     #[test]
@@ -726,6 +876,131 @@ mod tests {
             c.protected("/Users/me/.aws/config").unwrap().rule,
             "Cloud credentials"
         );
+    }
+
+    #[test]
+    fn strict_preset_pauses_the_sensitive_defaults() {
+        let strict: ConfigFile = toml::from_str("preset = \"strict\"").unwrap();
+        let c = Config::compile(strict, HOME).unwrap();
+        for path in [
+            "/Users/me/.ssh/id_ed25519",
+            "/Users/me/app/.env",
+            "/Users/me/certs/site.pem",
+            "/Users/me/.aws/credentials",
+        ] {
+            assert_eq!(
+                c.protected(path).unwrap().action,
+                RuleAction::Pause,
+                "{path}"
+            );
+        }
+        // The rest stay alerts.
+        assert_eq!(
+            c.protected("/Users/me/.npmrc").unwrap().action,
+            RuleAction::Alert
+        );
+        assert_eq!(c.download_run_action(), RuleAction::Pause);
+        // The rules in force show the raised actions.
+        assert_eq!(c.effective.preset, Preset::Strict);
+        assert!(c
+            .effective
+            .protect
+            .iter()
+            .any(|r| r.name == "SSH keys" && r.action == RuleAction::Pause));
+
+        let standard = Config::defaults(HOME).unwrap();
+        assert_eq!(
+            standard
+                .protected("/Users/me/.ssh/id_ed25519")
+                .unwrap()
+                .action,
+            RuleAction::Alert
+        );
+        assert_eq!(standard.download_run_action(), RuleAction::Alert);
+    }
+
+    #[test]
+    fn strict_preset_leaves_your_own_rules_alone() {
+        let file: ConfigFile = toml::from_str(
+            r#"
+            preset = "strict"
+            [[protect]]
+            name = "Keys"
+            paths = ["~/.ssh/**"]
+            action = "block"
+            "#,
+        )
+        .unwrap();
+        let c = Config::compile(file, HOME).unwrap();
+        let hit = c.protected("/Users/me/.ssh/id_ed25519").unwrap();
+        assert_eq!((hit.rule.as_str(), hit.action), ("Keys", RuleAction::Block));
+
+        // With no built-in rules, strict only changes downloaded code.
+        let file: ConfigFile =
+            toml::from_str("preset = \"strict\"\nreplace_defaults = true").unwrap();
+        let c = Config::compile(file, HOME).unwrap();
+        assert!(c.protected("/Users/me/.ssh/id_ed25519").is_none());
+        assert_eq!(c.download_run_action(), RuleAction::Pause);
+        assert!(toml::from_str::<ConfigFile>("preset = \"loose\"").is_err());
+    }
+
+    #[test]
+    fn block_rules_become_sandbox_paths() {
+        let file: ConfigFile = toml::from_str(
+            r#"
+            [[protect]]
+            name = "Keys"
+            paths = ["~/.ssh/**", "~/.kube/config"]
+            except = ["~/.ssh/known_hosts", "**/*.pub"]
+            action = "block"
+
+            [[protect]]
+            name = "Anywhere"
+            paths = ["**/.env", "~/work/**/key"]
+            action = "block"
+
+            [[protect]]
+            name = "Pausing"
+            paths = ["~/clients/**"]
+            action = "pause"
+            "#,
+        )
+        .unwrap();
+        let paths = Config::compile(file, HOME).unwrap().block_paths();
+        assert_eq!(
+            paths.deny,
+            ["/Users/me/.ssh", "/Users/me/.kube/config"],
+            "only whole folders and files, only block rules"
+        );
+        assert_eq!(paths.allow, ["/Users/me/.ssh/known_hosts"]);
+        // Nothing blocks by default.
+        assert_eq!(
+            Config::defaults(HOME).unwrap().block_paths(),
+            BlockPaths::default()
+        );
+    }
+
+    #[test]
+    fn block_paths_include_private_spellings_and_network_hosts_load() {
+        let file: ConfigFile = toml::from_str(
+            r#"
+            [network]
+            allow = ["*.corp.example"]
+
+            [[protect]]
+            name = "Scratch"
+            paths = ["/tmp/secrets/**"]
+            action = "block"
+            "#,
+        )
+        .unwrap();
+        let c = Config::compile(file, HOME).unwrap();
+        assert_eq!(
+            c.block_paths().deny,
+            ["/tmp/secrets", "/private/tmp/secrets"]
+        );
+        assert_eq!(c.network_allow(), ["*.corp.example"]);
+        assert!(Config::defaults(HOME).unwrap().network_allow().is_empty());
     }
 
     #[test]

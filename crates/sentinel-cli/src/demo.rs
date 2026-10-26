@@ -258,3 +258,91 @@ pub fn events() -> Vec<SensorEvent> {
     );
     s.events
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::Hub;
+    use sentinel_core::{Config, Engine};
+
+    fn demo_hub() -> std::sync::Arc<Hub> {
+        let config = Config::compile(config_file(), HOME).unwrap();
+        let hub = Hub::new(Engine::new(config), "demo", false);
+        events().iter().for_each(|e| hub.handle(e));
+        hub
+    }
+
+    #[test]
+    fn three_agents_two_still_running_one_of_them_paused() {
+        let hub = demo_hub();
+        let engine = hub.engine();
+        let mut seen: Vec<(String, bool)> = engine
+            .sessions()
+            .map(|s| (s.info.agent.clone(), s.info.ended_at.is_some()))
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("Antigravity".to_string(), false),
+                ("Claude Code".to_string(), false),
+                ("Codex".to_string(), true),
+            ]
+        );
+        let paused = |agent: &str| {
+            engine
+                .sessions()
+                .find(|s| s.info.agent == agent)
+                .unwrap()
+                .paused
+                .is_some()
+        };
+        assert!(paused("Antigravity"), "it listed ~/clients and waits");
+        assert!(!paused("Claude Code") && !paused("Codex"));
+    }
+
+    #[test]
+    fn only_the_pause_rule_folder_pauses_and_it_is_alerted() {
+        let hub = demo_hub();
+        let engine = hub.engine();
+        let alerts = |agent: &str| {
+            engine
+                .sessions()
+                .find(|s| s.info.agent == agent)
+                .map(|s| s.summary().alerts)
+                .unwrap()
+        };
+        assert!(alerts("Antigravity") > 0, "it lists ~/clients");
+        let anti = engine.sessions().find(|s| s.info.agent == "Antigravity");
+        let hit = anti
+            .unwrap()
+            .paths
+            .keys()
+            .any(|p| p.starts_with("/Users/demo/clients"));
+        assert!(hit);
+        // The demo never touches the sensitive defaults outside that session.
+        assert!(engine
+            .sessions()
+            .filter(|s| s.info.agent != "Antigravity")
+            .all(|s| s.summary().paused.is_none()));
+    }
+
+    #[test]
+    fn the_demo_has_the_same_shape_every_run() {
+        // Two builds of the demo describe the same shape even though the
+        // clock differs.
+        let shape = |hub: std::sync::Arc<Hub>| {
+            let engine = hub.engine();
+            let mut v: Vec<_> = engine
+                .sessions()
+                .map(|s| {
+                    let sum = s.summary();
+                    (sum.info.agent, sum.paths, sum.alerts, sum.processes)
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(shape(demo_hub()), shape(demo_hub()));
+    }
+}

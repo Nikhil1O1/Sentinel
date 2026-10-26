@@ -6,7 +6,7 @@
 //! link left in browser history is worthless. Resuming or killing a session
 //! is refused when the request comes from a process inside a watched session,
 //! or from a process Sentinel can't identify, so an agent can't approve
-//! itself.
+//! itself; so is allowing or refusing a connection `sentinel run` is holding.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -29,6 +29,7 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::hub::{Hub, Released};
+use crate::proxy::{Held, HeldInfo};
 
 const COOKIE: &str = "sentinel_token";
 /// Accesses returned with a session's detail; the full list is in `paths`.
@@ -49,6 +50,8 @@ pub struct AppState {
     /// The current login-link nonce, cleared once used.
     login: Arc<Mutex<Option<String>>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
+    /// The connections `sentinel run` is holding, if it is the one serving.
+    held: Option<Arc<Held>>,
 }
 
 impl AppState {
@@ -59,7 +62,14 @@ impl AppState {
             secret: new_token(),
             login: Arc::new(Mutex::new(None)),
             shutdown,
+            held: None,
         }
+    }
+
+    /// Serve the connections a proxy is holding, to be allowed or refused.
+    pub fn with_held(mut self, held: Arc<Held>) -> Self {
+        self.held = Some(held);
+        self
     }
 
     /// A fresh single-use login link; any earlier unused link stops working.
@@ -78,6 +88,8 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/resume", post(resume))
         .route("/sessions/{id}/kill", post(kill))
         .route("/alerts", get(alerts))
+        .route("/connections", get(connections))
+        .route("/connections/{id}/{verdict}", post(answer_connection))
         .route("/rules", get(rules))
         .route("/live", get(live))
         .layer(middleware::from_fn_with_state(
@@ -359,23 +371,7 @@ async fn release(
     kill: bool,
 ) -> Response {
     if state.hub.freeze_enabled() {
-        let port = state.port;
-        let lineage = tokio::task::spawn_blocking(move || {
-            crate::peer::peer_pid(peer, port).map(crate::peer::lineage)
-        })
-        .await
-        .ok()
-        .flatten();
-        let refusal = match lineage {
-            None => Some("Sentinel couldn't tell which program sent this request"),
-            Some(pids) => {
-                let engine = state.hub.engine();
-                pids.iter()
-                    .any(|&pid| engine.session_of(pid).is_some())
-                    .then_some("requests from a watched AI session can't resume or kill sessions")
-            }
-        };
-        if let Some(reason) = refusal {
+        if let Some(reason) = refusal(&state, peer, "resume or kill sessions").await {
             return (StatusCode::FORBIDDEN, reason).into_response();
         }
     }
@@ -392,6 +388,60 @@ async fn release(
             .into_response(),
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Why a request from `peer` mustn't decide `what` for the user: Sentinel
+/// can't tell which program sent it, or it comes from inside a watched
+/// session (an agent can't approve itself).
+async fn refusal(state: &AppState, peer: SocketAddr, what: &str) -> Option<String> {
+    let port = state.port;
+    let lineage = tokio::task::spawn_blocking(move || {
+        crate::peer::peer_pid(peer, port).map(crate::peer::lineage)
+    })
+    .await
+    .ok()
+    .flatten();
+    match lineage {
+        None => Some("Sentinel couldn't tell which program sent this request".to_string()),
+        Some(pids) => {
+            let engine = state.hub.engine();
+            pids.iter()
+                .any(|&pid| engine.session_of(pid).is_some())
+                .then(|| format!("requests from a watched AI session can't {what}"))
+        }
+    }
+}
+
+/// Connections `sentinel run` is holding for an answer.
+async fn connections(State(state): State<AppState>) -> Json<Vec<HeldInfo>> {
+    Json(state.held.as_ref().map(|h| h.list()).unwrap_or_default())
+}
+
+async fn answer_connection(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path((id, verdict)): Path<(u64, String)>,
+) -> Response {
+    let allow = match verdict.as_str() {
+        "allow" => true,
+        "deny" => false,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let Some(held) = &state.held else {
+        return (StatusCode::NOT_FOUND, "no connections are held").into_response();
+    };
+    if let Some(reason) = refusal(&state, peer, "allow or refuse connections").await {
+        return (StatusCode::FORBIDDEN, reason).into_response();
+    }
+    if held.resolve(id, allow) {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::CONFLICT,
+            "that connection isn't waiting any more",
+        )
+            .into_response()
     }
 }
 
@@ -615,6 +665,117 @@ mod tests {
         assert_eq!(paused_at(hub), None);
     }
 
+    #[tokio::test]
+    async fn connections_need_the_cookie_and_list_what_is_held() {
+        let held = Arc::new(Held::default());
+        let engine = Engine::new(Config::defaults("/Users/me").unwrap());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let state = AppState::new(Hub::new(engine, "run", false), 7878, rx).with_held(held.clone());
+        let app = router(state.clone());
+        assert_eq!(
+            status_of(&app, get("/api/connections", "127.0.0.1:7878", None)).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let list = |app: Router| {
+            let req = get("/api/connections", "127.0.0.1:7878", Some(&state.secret));
+            async move {
+                let res = app.oneshot(req).await.unwrap();
+                let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap()
+            }
+        };
+        assert!(list(app.clone()).await.is_empty());
+        let (id, _wait) = held.add("evil.example:443", uuid::Uuid::nil());
+        let rows = list(app.clone()).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["target"], "evil.example:443");
+        assert_eq!(rows[0]["id"], id);
+        // Answers for something that isn't held, or the wrong verb, are not found.
+        let post = |path: String| {
+            Request::post(path)
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::COOKIE, format!("{COOKIE}={}", state.secret))
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50_000))))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            status_of(&app, post(format!("/api/connections/{id}/maybe"))).await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_not_running_a_proxy_has_nothing_to_answer() {
+        let (app, state) = app();
+        let req = Request::post("/api/connections/1/allow")
+            .header(header::HOST, "127.0.0.1:7878")
+            .header(header::COOKIE, format!("{COOKIE}={}", state.secret))
+            .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50_000))))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status_of(&app, req).await, StatusCode::NOT_FOUND);
+    }
+
+    /// The agent can't allow its own connection, but the user's browser can.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_someone_outside_the_session_can_allow_a_held_connection() {
+        use sentinel_model::now_ms;
+        use sentinel_sensor::SensorEvent;
+
+        let listener = bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let held = Arc::new(Held::default());
+        let engine = Engine::new(Config::defaults("/Users/me").unwrap());
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        // Freezing is off, as in `sentinel run`: the check still applies.
+        let state = AppState::new(Hub::new(engine, "run", false), port, rx).with_held(held.clone());
+        tokio::spawn(serve(listener, state.clone()));
+        let (id, mut wait) = held.add("evil.example:443", uuid::Uuid::nil());
+        let url = format!("http://127.0.0.1:{port}/api/connections/{id}/allow");
+        let curl = format!(
+            "curl -s -o /dev/null -w '%{{http_code}}' -X POST -b '{COOKIE}={}' '{url}'",
+            state.secret
+        );
+        // From inside the watched session (a child the sensor hasn't reported).
+        let agent = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("sleep 1; {curl}; true")])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        state.hub.handle(&SensorEvent::Exec {
+            ts: now_ms(),
+            pid: agent.id() as i32,
+            ppid: std::process::id() as i32,
+            executable: "/usr/local/bin/claude".into(),
+            args: vec!["claude".into()],
+            cwd: None,
+        });
+        let out = tokio::task::spawn_blocking(move || agent.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "403");
+        assert_eq!(held.list().len(), 1, "still waiting");
+        assert!(wait.try_recv().is_err());
+
+        // From a program that isn't in any session.
+        let user = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("{curl}; true")])
+                .output()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&user.stdout), "204");
+        assert_eq!(wait.try_recv(), Ok(true));
+        assert!(held.list().is_empty());
+    }
+
     /// A program started by a watched session is refused even before its own
     /// start has been seen: its parent is in the session.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -715,6 +876,375 @@ mod tests {
         let times: Vec<i64> = alerts.iter().map(|a| a.ts).collect();
         let expected: Vec<i64> = (0..ALERTS_CAP as i64).map(|i| ts - i * 3_000).collect();
         assert_eq!(times, expected);
+    }
+
+    /// GET `uri` with the cookie and parse the JSON body.
+    async fn json(app: &Router, state: &AppState, uri: &str) -> (StatusCode, serde_json::Value) {
+        let res = app
+            .clone()
+            .oneshot(get(uri, "127.0.0.1:7878", Some(&state.secret)))
+            .await
+            .unwrap();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    /// One agent session that has read an `.aws` file, so it has an alert.
+    fn session_with_alert(state: &AppState) -> uuid::Uuid {
+        use sentinel_model::AccessKind;
+        use sentinel_sensor::SensorEvent;
+
+        state.hub.handle(&SensorEvent::Exec {
+            ts: 1_000,
+            pid: 100,
+            ppid: 1,
+            executable: "/usr/local/bin/claude".into(),
+            args: vec!["claude".into()],
+            cwd: None,
+        });
+        state.hub.handle(&SensorEvent::File {
+            ts: 2_000,
+            pid: 100,
+            ppid: 1,
+            executable: String::new(),
+            kind: AccessKind::Read,
+            path: "/Users/me/.aws/credentials".into(),
+            to_path: None,
+            is_dir: false,
+            refused: false,
+        });
+        let id = state.hub.engine().sessions().next().unwrap().info.id;
+        id
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_mode_and_platform() {
+        let (app, state) = app();
+        let (code, body) = json(&app, &state, "/api/status").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["mode"], "demo");
+        assert_eq!(body["freeze_enabled"], false);
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["platform"], std::env::consts::OS);
+    }
+
+    #[tokio::test]
+    async fn session_detail_has_paths_alerts_and_processes() {
+        let (app, state) = app();
+        let id = session_with_alert(&state);
+        let (code, body) = json(&app, &state, &format!("/api/sessions/{id}")).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["summary"]["id"], id.to_string());
+        assert_eq!(body["processes"].as_array().unwrap().len(), 1);
+        assert_eq!(body["paths"][0]["path"], "/Users/me/.aws/credentials");
+        assert_eq!(body["alerts"].as_array().unwrap().len(), 1);
+        assert_eq!(body["recent"].as_array().unwrap().len(), 1);
+
+        let missing = uuid::Uuid::now_v7();
+        let uri = format!("/api/sessions/{missing}");
+        assert_eq!(json(&app, &state, &uri).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            json(&app, &state, "/api/sessions/not-an-id").await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn kill_only_applies_to_a_paused_session() {
+        let (app, state) = app();
+        let id = session_with_alert(&state);
+        let post = |id: uuid::Uuid| {
+            Request::post(format!("/api/sessions/{id}/kill"))
+                .header(header::HOST, "127.0.0.1:7878")
+                .header(header::COOKIE, format!("{COOKIE}={}", state.secret))
+                .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 50_000))))
+                .body(Body::empty())
+                .unwrap()
+        };
+        // An alert-only rule never paused it, so there is nothing to kill.
+        assert_eq!(status_of(&app, post(id)).await, StatusCode::CONFLICT);
+        assert_eq!(
+            status_of(&app, post(uuid::Uuid::now_v7())).await,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
+    async fn rules_are_the_effective_config() {
+        let (app, state) = app();
+        let (code, body) = json(&app, &state, "/api/rules").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["home"], "/Users/me");
+        assert!(body["agent"].as_array().is_some_and(|a| !a.is_empty()));
+        assert!(body["protect"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "SSH keys"));
+    }
+
+    #[tokio::test]
+    async fn unknown_paths_get_the_app_shell_with_a_strict_policy() {
+        let (app, _) = app();
+        let res = app
+            .oneshot(get("/some/client/route", "127.0.0.1:7878", None))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let headers = res.headers().clone();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        if Assets::get("index.html").is_some() {
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+            assert!(csp.contains("default-src 'self'") && csp.contains("frame-ancestors 'none'"));
+        } else {
+            assert!(body.contains("isn't built into this binary"), "{body}");
+        }
+    }
+
+    /// Samples of every JSON shape the UI reads, kept in `ui/test/fixtures`.
+    /// `ui/test/contract.test.ts` checks the TypeScript types against them,
+    /// and this checks the Rust side still produces them, so a renamed or
+    /// dropped field fails one side or the other. Run with
+    /// `UPDATE_FIXTURES=1` to rewrite them after a deliberate change.
+    mod contract {
+        use super::*;
+        use sentinel_core::config::{ConfigFile, ProtectRule};
+        use sentinel_model::{AccessKind, RuleAction};
+        use sentinel_sensor::SensorEvent;
+        use serde_json::{json, Value};
+        use std::collections::HashMap;
+
+        const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ui/test/fixtures");
+
+        /// Times and ids differ every run; what the UI depends on is that
+        /// they are there, and null where the type says so.
+        fn normalize(value: &mut Value, ids: &mut HashMap<String, String>) {
+            const TIMES: [&str; 7] = [
+                "ts",
+                "since",
+                "first_ts",
+                "last_ts",
+                "started_at",
+                "ended_at",
+                "exited_at",
+            ];
+            match value {
+                Value::Object(map) => {
+                    for (key, v) in map.iter_mut() {
+                        if TIMES.contains(&key.as_str()) && v.is_number() {
+                            *v = json!(0);
+                        } else {
+                            normalize(v, ids);
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter_mut().for_each(|v| normalize(v, ids)),
+                Value::String(text) if is_uuid(text) => {
+                    let next = format!("00000000-0000-7000-8000-{:012}", ids.len() + 1);
+                    *text = ids.entry(text.clone()).or_insert(next).clone();
+                }
+                _ => {}
+            }
+        }
+
+        fn is_uuid(text: &str) -> bool {
+            text.len() == 36
+                && text.char_indices().all(|(i, c)| match i {
+                    8 | 13 | 18 | 23 => c == '-',
+                    _ => c.is_ascii_hexdigit(),
+                })
+        }
+
+        fn check(name: &str, mut value: Value, ids: &mut HashMap<String, String>) {
+            normalize(&mut value, ids);
+            let mut text = serde_json::to_string_pretty(&value).unwrap();
+            text.push('\n');
+            let path = std::path::Path::new(FIXTURES).join(format!("{name}.json"));
+            if std::env::var_os("UPDATE_FIXTURES").is_some() {
+                std::fs::create_dir_all(FIXTURES).unwrap();
+                std::fs::write(&path, &text).unwrap();
+                return;
+            }
+            let expected = std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(
+                expected == text,
+                "{name}.json is out of date with what the server sends; if the change is \
+                 deliberate, run `UPDATE_FIXTURES=1 cargo test -p sentinel-cli contract` \
+                 and update ui/src/lib/api.ts and ui/test/contract.test.ts to match.\n\
+                 --- expected\n{expected}\n--- actual\n{text}"
+            );
+        }
+
+        fn file(ts: i64, pid: i32, kind: AccessKind, path: &str, refused: bool) -> SensorEvent {
+            SensorEvent::File {
+                ts,
+                pid,
+                ppid: 1,
+                executable: String::new(),
+                kind,
+                path: path.into(),
+                to_path: None,
+                is_dir: false,
+                refused,
+            }
+        }
+
+        fn exec(ts: i64, pid: i32, ppid: i32, exe: &str) -> SensorEvent {
+            SensorEvent::Exec {
+                ts,
+                pid,
+                ppid,
+                executable: exe.into(),
+                args: vec![exe.rsplit('/').next().unwrap().into()],
+                cwd: Some("/Users/me/code".into()),
+            }
+        }
+
+        #[tokio::test]
+        async fn what_the_server_sends_is_what_the_ui_expects() {
+            let rules = ConfigFile {
+                protect: vec![ProtectRule {
+                    name: "Clients".into(),
+                    paths: vec!["/clients/**".into()],
+                    except: vec![],
+                    action: RuleAction::Pause,
+                }],
+                ..Default::default()
+            };
+            let engine = Engine::new(Config::compile(rules, "/Users/me").unwrap());
+            let (_tx, rx) = tokio::sync::watch::channel(false);
+            let held = Arc::new(Held::default());
+            let state =
+                AppState::new(Hub::new(engine, "demo", false), 7878, rx).with_held(held.clone());
+            let app = router(state.clone());
+            let hub = &state.hub;
+            let mut live = hub.subscribe();
+
+            hub.set_watching(true, Some("fixtures".into()));
+            for e in [
+                exec(1_000, 100, 1, "/usr/local/bin/claude"),
+                exec(1_100, 101, 100, "/bin/sh"),
+                file(
+                    1_200,
+                    100,
+                    AccessKind::Read,
+                    "/Users/me/.aws/credentials",
+                    false,
+                ),
+                file(
+                    1_300,
+                    101,
+                    AccessKind::Write,
+                    "/Users/me/code/app.ts",
+                    false,
+                ),
+                file(1_400, 100, AccessKind::Read, "/Users/me/.ssh/id_rsa", true),
+                file(2_000, 100, AccessKind::Read, "/clients/a", false),
+            ] {
+                hub.handle(&e);
+            }
+            let id = hub.engine().sessions().next().unwrap().info.id;
+            hub.release(&id, false, None).unwrap();
+            for e in [
+                file(3_000, 100, AccessKind::Read, "/clients/b", false),
+                exec(4_000, 200, 1, "/usr/local/bin/codex"),
+                file(4_100, 200, AccessKind::Read, "/Users/me/code/b.ts", false),
+                SensorEvent::Exit {
+                    ts: 4_200,
+                    pid: 101,
+                },
+                SensorEvent::Exit {
+                    ts: 4_300,
+                    pid: 200,
+                },
+            ] {
+                hub.handle(&e);
+            }
+            hub.connection(100, "api.example.com:443", None);
+            held.add("held.example.com:443", id);
+
+            let mut ids = HashMap::new();
+            let cookie = state.secret.clone();
+            let fetch = |uri: String| {
+                let app = app.clone();
+                let cookie = cookie.clone();
+                async move {
+                    let res = app
+                        .oneshot(get(&uri, "127.0.0.1:7878", Some(&cookie)))
+                        .await
+                        .unwrap();
+                    assert_eq!(res.status(), StatusCode::OK, "{uri}");
+                    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    serde_json::from_slice::<Value>(&body).unwrap()
+                }
+            };
+            let mut status = fetch("/api/status".into()).await;
+            status["platform"] = json!("test-os");
+            status["version"] = json!("0.0.0");
+            check("status", status, &mut ids);
+            check("sessions", fetch("/api/sessions".into()).await, &mut ids);
+            check(
+                "session",
+                fetch(format!("/api/sessions/{id}")).await,
+                &mut ids,
+            );
+            check("alerts", fetch("/api/alerts".into()).await, &mut ids);
+            check("rules", fetch("/api/rules".into()).await, &mut ids);
+            check(
+                "connections",
+                fetch("/api/connections".into()).await,
+                &mut ids,
+            );
+
+            // The first of each kind of live event.
+            let mut seen: Vec<Value> = vec![];
+            while let Ok(event) = live.try_recv() {
+                let value = serde_json::to_value(&event).unwrap();
+                if !seen.iter().any(|v| v["type"] == value["type"]) {
+                    seen.push(value);
+                }
+            }
+            let mut types: Vec<String> = seen
+                .iter()
+                .map(|v| v["type"].as_str().unwrap().to_string())
+                .collect();
+            types.sort();
+            assert_eq!(
+                types,
+                [
+                    "access",
+                    "process_exited",
+                    "process_started",
+                    "sensor_status",
+                    "session_ended",
+                    "session_paused",
+                    "session_resumed",
+                    "session_started",
+                ],
+                "the scenario should produce one of each live event"
+            );
+            seen.sort_by_key(|v| v["type"].as_str().unwrap().to_string());
+            check("live", Value::Array(seen), &mut ids);
+
+            // Every value of the enums the UI lists out by hand.
+            let kinds: Vec<_> = AccessKind::ALL.iter().map(|k| k.as_str()).collect();
+            let actions: Vec<Value> = [RuleAction::Alert, RuleAction::Pause, RuleAction::Block]
+                .iter()
+                .map(|a| serde_json::to_value(a).unwrap())
+                .collect();
+            let enums = json!({"access_kinds": kinds, "rule_actions": actions});
+            check("enums", enums, &mut ids);
+        }
     }
 
     #[tokio::test]

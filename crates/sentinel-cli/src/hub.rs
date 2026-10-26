@@ -15,7 +15,7 @@ use std::time::Duration;
 use sentinel_core::freeze::{self, Signal};
 use sentinel_core::journal::Journal;
 use sentinel_core::{Engine, FreezeRequest};
-use sentinel_model::{now_ms, LiveEvent, RuleAction, SessionId};
+use sentinel_model::{now_ms, LiveEvent, RuleAction, RuleHit, SessionId};
 use sentinel_sensor::{RunningProcess, SensorEvent};
 use serde::Serialize;
 use tokio::sync::broadcast;
@@ -204,6 +204,32 @@ impl Hub {
     pub fn publish(&self, events: &[LiveEvent]) {
         let _engine = self.engine();
         self.publish_locked(events);
+    }
+
+    /// Start a session for an agent Sentinel launched itself, and publish it.
+    pub fn begin_session(
+        &self,
+        pid: i32,
+        ppid: i32,
+        executable: &str,
+        args: &[String],
+        cwd: Option<String>,
+    ) -> Option<SessionId> {
+        let mut engine = self.engine();
+        let events = engine.begin_session(pid, ppid, executable, args, cwd, now_ms());
+        self.publish_locked(&events);
+        match events.first() {
+            Some(LiveEvent::SessionStarted(info)) => Some(info.id),
+            _ => None,
+        }
+    }
+
+    /// Record a network connection by the agent session `pid` belongs to;
+    /// `hold` flags one that is waiting for the user.
+    pub fn connection(&self, pid: i32, target: &str, hold: Option<RuleHit>) {
+        let mut engine = self.engine();
+        let out = engine.connection(now_ms(), pid, target, hold);
+        self.publish_locked(&out.events);
     }
 
     /// Seed from a snapshot taken once the source is live, for agents that
@@ -478,7 +504,7 @@ mod tests {
     use sentinel_core::Config;
     use sentinel_model::AccessKind;
 
-    fn hub(freeze: bool) -> Arc<Hub> {
+    fn pausing_config() -> Config {
         let file = ConfigFile {
             protect: vec![ProtectRule {
                 name: "Clients".into(),
@@ -488,11 +514,11 @@ mod tests {
             }],
             ..Default::default()
         };
-        Hub::new(
-            Engine::new(Config::compile(file, "/home/me").unwrap()),
-            "test",
-            freeze,
-        )
+        Config::compile(file, "/home/me").unwrap()
+    }
+
+    fn hub(freeze: bool) -> Arc<Hub> {
+        Hub::new(Engine::new(pausing_config()), "test", freeze)
     }
 
     /// Sensors stamp events with the wall clock, which freezing checks
@@ -690,5 +716,126 @@ mod tests {
         };
         assert!(!h.gate(&open(500)));
         assert!(h.gate(&open(600)), "not an agent process");
+    }
+    /// The one-letter process state from `ps`, e.g. "T" for stopped.
+    fn state_of(pid: i32) -> String {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn thaw_from_file_resumes_recorded_pids_and_removes_the_file() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        freeze::signal_all(&[pid], Signal::Stop).unwrap();
+        assert!(stopped_within(pid, Duration::from_secs(2)));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("frozen.json");
+        std::fs::write(&file, format!("[{pid}]")).unwrap();
+
+        thaw_from_file(&file);
+        assert!(!file.exists());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!state_of(pid).starts_with('T'), "{}", state_of(pid));
+        child.kill().unwrap();
+        let _ = child.wait();
+
+        // Unreadable, empty and garbled files are all harmless.
+        thaw_from_file(&dir.path().join("missing.json"));
+        std::fs::write(&file, "not json").unwrap();
+        thaw_from_file(&file);
+        assert!(!file.exists());
+    }
+
+    fn journaled_hub(dir: &std::path::Path, freeze: bool) -> (Arc<Hub>, PathBuf, PathBuf) {
+        let (journal_path, frozen) = (dir.join("journal.jsonl"), dir.join("frozen.json"));
+        let hub = Hub::with_journal(
+            Engine::new(pausing_config()),
+            Journal::open(&journal_path).unwrap(),
+            frozen.clone(),
+            freeze,
+        );
+        (hub, journal_path, frozen)
+    }
+
+    #[test]
+    fn journaled_events_restore_the_session_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (h, journal_path, _) = journaled_hub(dir.path(), false);
+        h.handle(&exec(4242, 1, "/usr/local/bin/claude"));
+        h.handle(&SensorEvent::File {
+            ts: now_ms(),
+            pid: 4242,
+            ppid: 1,
+            executable: String::new(),
+            kind: AccessKind::Read,
+            path: "/home/me/.aws/credentials".into(),
+            to_path: None,
+            is_dir: false,
+            refused: false,
+        });
+        h.flush();
+
+        let mut restored = Engine::new(pausing_config());
+        let skipped = sentinel_core::journal::load(&journal_path, |e| restored.apply(&e)).unwrap();
+        assert_eq!(skipped, 0);
+        let s = restored.sessions().next().expect("session restored");
+        assert_eq!(s.info.agent, "Claude Code");
+        assert_eq!(s.summary().alerts, 1);
+    }
+
+    /// The pids recorded in `frozen_file`, once `holds(pids)` is true. The
+    /// record is process-wide, so tests running in parallel add their own
+    /// pids to it; each test only looks for its own.
+    fn recorded_when(path: &std::path::Path, holds: impl Fn(&[i32]) -> bool) -> bool {
+        for _ in 0..150 {
+            let pids: Vec<i32> = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            if holds(&pids) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn frozen_pids_are_recorded_while_paused_and_cleared_on_release() {
+        let mut agent = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let a = agent.id() as i32;
+        let dir = tempfile::tempdir().unwrap();
+        let (h, _, frozen) = journaled_hub(dir.path(), true);
+        h.handle(&exec(a, 1, "/usr/local/bin/claude"));
+        h.handle(&SensorEvent::File {
+            ts: now_ms(),
+            pid: a,
+            ppid: 1,
+            executable: String::new(),
+            kind: AccessKind::Read,
+            path: "/clients/x".into(),
+            to_path: None,
+            is_dir: false,
+            refused: false,
+        });
+        let paused = recorded_when(&frozen, |p| p.contains(&a));
+        let id = h.engine().sessions().next().unwrap().info.id;
+        let released = h.release(&id, false, None).unwrap();
+        let cleared = recorded_when(&frozen, |p| !p.contains(&a));
+        agent.kill().unwrap();
+        let _ = agent.wait();
+        assert!(paused, "pause records the stopped pid");
+        assert_eq!(released, Released::Yes);
+        assert!(cleared, "resuming drops it from the record");
     }
 }

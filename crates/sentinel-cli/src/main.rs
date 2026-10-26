@@ -3,6 +3,8 @@ mod hook;
 mod hub;
 mod paths;
 mod peer;
+mod proxy;
+mod run;
 mod server;
 
 use std::path::{Path, PathBuf};
@@ -93,6 +95,54 @@ enum Cmd {
         #[command(flatten)]
         config: ConfigArgs,
     },
+    /// Start an AI agent with its network going through Sentinel's proxy
+    /// and the `block` paths unreadable (macOS).
+    Run {
+        /// Port for the page that shows its connections; if it is taken (say
+        /// by another agent) a free one is used. Not the watcher's 7878.
+        #[arg(long, default_value_t = 7879)]
+        port: u16,
+        #[command(flatten)]
+        config: ConfigArgs,
+        /// Don't sandbox the agent: set the proxy variables and log, but
+        /// nothing forces programs to use the proxy or hides block paths.
+        #[arg(long)]
+        no_sandbox: bool,
+        /// Also stop the agent resolving names itself (closes a channel for
+        /// leaking data in DNS lookups, but some tools then can't connect).
+        #[arg(long)]
+        block_dns: bool,
+        /// Hold connections to unknown hosts until you allow them (also
+        /// what `preset = "strict"` does).
+        #[arg(long)]
+        strict_network: bool,
+        /// Hosts that always pass, besides the built-in ones; `*.example.com`
+        /// matches subdomains.
+        #[arg(long, value_delimiter = ',')]
+        allow_host: Vec<String>,
+        /// The agent's command, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Make an agent's usual command (`claude`, `codex`, ...) start with
+    /// `sentinel run`.
+    Shims {
+        #[command(subcommand)]
+        action: ShimCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ShimCmd {
+    /// Put wrappers in ~/.sentinel/bin; add that folder to the front of PATH.
+    Install {
+        #[command(flatten)]
+        config: ConfigArgs,
+        /// Commands to wrap [default: the agents Sentinel knows].
+        names: Vec<String>,
+    },
+    /// Remove the wrappers.
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -209,6 +259,60 @@ fn main() -> anyhow::Result<()> {
             let home = paths::user_home();
             let config = load_config(&config, &home)?;
             print!("{}", toml::to_string_pretty(&config.effective)?);
+            Ok(())
+        }
+        Cmd::Run {
+            port,
+            config,
+            no_sandbox,
+            block_dns,
+            strict_network,
+            allow_host,
+            command,
+        } => {
+            let home = paths::user_home();
+            let config = load_config(&config, &home)?;
+            let code = run::run(
+                run::RunOptions {
+                    port,
+                    no_sandbox,
+                    block_dns,
+                    strict_network,
+                    allow_host,
+                    argv: command,
+                },
+                config,
+                &home,
+            )?;
+            std::process::exit(code);
+        }
+        Cmd::Shims { action } => {
+            let home = paths::user_home();
+            match action {
+                ShimCmd::Install { config, names } => {
+                    let names = if names.is_empty() {
+                        run::default_shim_names(&load_config(&config, &home)?)
+                    } else {
+                        names
+                    };
+                    let exe = std::env::current_exe().context("finding this program")?;
+                    for line in run::install_shims(&home, &exe, &names)? {
+                        println!("{line}");
+                    }
+                    println!(
+                        "\nPut the wrappers first on your PATH, for example in ~/.zshrc:\n  \
+                         export PATH=\"{}:$PATH\"\n\
+                         Then `claude` and the rest start with `sentinel run`. Programs started \
+                         by full path, and desktop apps, don't.",
+                        run::shim_dir(&home).display()
+                    );
+                }
+                ShimCmd::Uninstall => {
+                    for line in run::uninstall_shims(&home)? {
+                        println!("{line}");
+                    }
+                }
+            }
             Ok(())
         }
     }
@@ -375,7 +479,8 @@ fn run_server(hub: Arc<Hub>, serve: ServeArgs) -> anyhow::Result<()> {
             .await
             .with_context(|| format!("listening on 127.0.0.1:{}", serve.port))?;
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        let state = AppState::new(hub, serve.port, stop_rx);
+        let port = listener.local_addr()?.port();
+        let state = AppState::new(hub, port, stop_rx);
         eprintln!("sentinel: open {}", state.login_link());
         eprintln!("sentinel: each link works once; press Enter for a new one");
 

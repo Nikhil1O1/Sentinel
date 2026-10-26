@@ -678,3 +678,110 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod props {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A credential that starts with a digit, so neither its start nor any
+    /// five characters of it can turn up by chance in the text around it.
+    fn secret() -> impl Strategy<Value = String> {
+        "[0-9][A-Za-z0-9]{23,39}"
+    }
+
+    /// What must not appear once a secret has been redacted: more than the
+    /// four characters `mask` keeps.
+    fn leaked(out: &str, secret: &str) -> bool {
+        out.contains(&secret[..5])
+    }
+
+    proptest! {
+        #[test]
+        fn nothing_panics_on_any_text(
+            a in any::<String>(),
+            b in any::<String>(),
+            args in proptest::collection::vec(any::<String>(), 0..6),
+        ) {
+            let _ = mask(&a);
+            let _ = is_sensitive_name(&a);
+            let _ = redact_header(&a, &b);
+            let _ = redact_target(&a);
+            let _ = redact_command(&args);
+        }
+
+        #[test]
+        fn a_mask_hides_the_length_and_all_but_four_characters(value in any::<String>()) {
+            let out = mask(&value);
+            let shown = out.strip_suffix("****").expect("always ends in the mask");
+            prop_assert!(shown.chars().count() <= 4);
+            prop_assert!(value.trim().starts_with(shown));
+            if value.trim().chars().count() < 20 {
+                prop_assert_eq!(shown, "", "short values are masked whole");
+            }
+        }
+
+        #[test]
+        fn an_authorization_header_never_shows_the_credential(
+            secret in secret(),
+            scheme in prop_oneof![Just("Bearer"), Just("Basic"), Just("token"), Just("Custom")],
+            name in prop_oneof![Just("authorization"), Just("Authorization"), Just("AUTHORIZATION")],
+        ) {
+            let out = redact_header(name, &format!("{scheme} {secret}"));
+            prop_assert!(!leaked(&out, &secret), "{out}");
+        }
+
+        #[test]
+        fn cookies_keep_their_names_and_lose_their_values(
+            secret in secret(),
+            other in secret(),
+        ) {
+            let out = redact_header("cookie", &format!("session={secret}; theme={other}"));
+            prop_assert!(out.contains("session=") && out.contains("theme="), "{out}");
+            prop_assert!(!leaked(&out, &secret) && !leaked(&out, &other), "{out}");
+            let out = redact_header("set-cookie", &format!("sid={secret}; Path=/; HttpOnly"));
+            prop_assert!(!leaked(&out, &secret), "{out}");
+            prop_assert!(out.contains("Path=/") && out.contains("HttpOnly"), "{out}");
+        }
+
+        #[test]
+        fn credential_query_parameters_are_masked_and_the_rest_kept(
+            secret in secret(),
+            name in prop_oneof![Just("token"), Just("access_token"), Just("api_key"), Just("key"), Just("password")],
+            path in "/[a-z]{1,8}(/[a-z]{1,8}){0,3}",
+        ) {
+            let out = redact_target(&format!("{path}?page=2&{name}={secret}&sort=asc"));
+            prop_assert!(!leaked(&out, &secret), "{out}");
+            prop_assert!(out.starts_with(&format!("{path}?page=2&{name}=")), "{out}");
+            prop_assert!(out.ends_with("&sort=asc"), "{out}");
+        }
+
+        #[test]
+        fn secrets_on_a_command_line_are_masked(
+            secret in secret(),
+            flag in prop_oneof![Just("--token"), Just("--api-key"), Just("--password")],
+            var in prop_oneof![Just("OPENAI_API_KEY"), Just("GITHUB_TOKEN"), Just("DB_PASSWORD")],
+        ) {
+            // A flag with its value as the next argument, joined with `=`,
+            // an environment assignment, a header, and URL credentials.
+            let cases = [
+                vec!["tool".to_string(), flag.to_string(), secret.clone()],
+                vec!["tool".to_string(), format!("{flag}={secret}")],
+                vec![format!("{var}={secret}"), "tool".to_string()],
+                vec!["curl".to_string(), "-H".to_string(), format!("Authorization: Bearer {secret}")],
+                vec!["curl".to_string(), format!("https://user:{secret}@example.com/x")],
+            ];
+            for args in cases {
+                let out = redact_command(&args).join(" ");
+                prop_assert!(!leaked(&out, &secret), "{args:?} -> {out}");
+            }
+        }
+
+        #[test]
+        fn redacting_a_command_keeps_the_argument_count(
+            args in proptest::collection::vec(any::<String>(), 0..8),
+        ) {
+            prop_assert_eq!(redact_command(&args).len(), args.len());
+        }
+    }
+}

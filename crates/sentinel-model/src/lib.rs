@@ -36,10 +36,12 @@ pub enum AccessKind {
     Rename,
     /// Ran it as a program.
     Exec,
+    /// Opened a network connection; the access's `path` is `host:port`.
+    Connect,
 }
 
 impl AccessKind {
-    pub const ALL: [AccessKind; 7] = [
+    pub const ALL: [AccessKind; 8] = [
         AccessKind::List,
         AccessKind::Read,
         AccessKind::Write,
@@ -47,6 +49,7 @@ impl AccessKind {
         AccessKind::Delete,
         AccessKind::Rename,
         AccessKind::Exec,
+        AccessKind::Connect,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -58,6 +61,7 @@ impl AccessKind {
             AccessKind::Delete => "delete",
             AccessKind::Rename => "rename",
             AccessKind::Exec => "exec",
+            AccessKind::Connect => "connect",
         }
     }
 

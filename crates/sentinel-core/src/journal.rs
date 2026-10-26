@@ -17,6 +17,7 @@ pub struct Journal {
     path: PathBuf,
     out: BufWriter<File>,
     written: u64,
+    rotate_at: u64,
 }
 
 impl Journal {
@@ -37,7 +38,16 @@ impl Journal {
             path: path.to_path_buf(),
             out: BufWriter::new(file),
             written,
+            rotate_at: ROTATE_BYTES,
         })
+    }
+
+    /// Rotate at `bytes` instead of the default, so rotation can be tested
+    /// without writing hundreds of megabytes.
+    #[cfg(test)]
+    fn rotating_at(mut self, bytes: u64) -> Self {
+        self.rotate_at = bytes;
+        self
     }
 
     pub fn append(&mut self, event: &LiveEvent) -> std::io::Result<()> {
@@ -48,7 +58,7 @@ impl Journal {
         line.push(b'\n');
         self.out.write_all(&line)?;
         self.written += line.len() as u64;
-        if self.written >= ROTATE_BYTES {
+        if self.written >= self.rotate_at {
             self.rotate()?;
         }
         Ok(())
@@ -168,5 +178,68 @@ mod tests {
         let mut none = 0;
         load(&dir.path().join("missing"), |_| none += 1).unwrap();
         assert_eq!(none, 0);
+    }
+
+    fn ended(ts: i64) -> LiveEvent {
+        LiveEvent::SessionEnded {
+            session_id: uuid::Uuid::now_v7(),
+            ts,
+        }
+    }
+
+    fn timestamps(path: &Path) -> Vec<i64> {
+        let mut seen = vec![];
+        load(path, |e| {
+            if let LiveEvent::SessionEnded { ts, .. } = e {
+                seen.push(ts)
+            }
+        })
+        .unwrap();
+        seen
+    }
+
+    #[test]
+    fn rotates_when_full_and_load_reads_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let mut j = Journal::open(&path).unwrap().rotating_at(1);
+        for ts in 1..=3 {
+            j.append(&ended(ts)).unwrap();
+        }
+        j.flush().unwrap();
+        // Every append crossed the limit, so each event sits in its own file.
+        assert!(rotated(&path, 1).exists() && rotated(&path, 2).exists());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(timestamps(&path), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn only_the_newest_rotated_files_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let mut j = Journal::open(&path).unwrap().rotating_at(1);
+        for ts in 1..=6 {
+            j.append(&ended(ts)).unwrap();
+        }
+        j.flush().unwrap();
+        assert!(!rotated(&path, KEEP_ROTATED + 1).exists());
+        assert_eq!(timestamps(&path), vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn reopening_counts_what_is_already_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.jsonl");
+        let mut j = Journal::open(&path).unwrap();
+        j.append(&ended(1)).unwrap();
+        j.flush().unwrap();
+        drop(j);
+        let size = std::fs::metadata(&path).unwrap().len();
+        // The old size counts towards the limit, so the next append rotates.
+        let mut j = Journal::open(&path).unwrap().rotating_at(size + 1);
+        j.append(&ended(2)).unwrap();
+        j.flush().unwrap();
+        assert!(rotated(&path, 1).exists());
+        assert_eq!(timestamps(&path), vec![1, 2]);
     }
 }

@@ -9,13 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use sentinel_model::{
-    Access, AccessKind, Command, LiveEvent, ProcessInfo, RuleAction, SessionId, SessionInfo,
+    Access, AccessKind, Command, LiveEvent, ProcessInfo, RuleAction, RuleHit, SessionId,
+    SessionInfo,
 };
 use sentinel_sensor::{RunningProcess, SensorEvent};
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::config::Config;
+use crate::config::{strictness, Config};
+use crate::detect;
 
 /// Accesses kept per session for the feed.
 const RECENT_CAP: usize = 2_000;
@@ -36,6 +38,12 @@ const ENDED_WEIGHT_BUDGET: usize = 400_000;
 const EXITED_PROCESSES_CAP: usize = 2_000;
 /// Process names remembered per path.
 const PATH_PROCESSES_CAP: usize = 8;
+
+/// Files a session downloaded that are remembered, to notice one being run.
+const DOWNLOADS_CAP: usize = 64;
+
+/// The rule behind an alert for running a file the session just downloaded.
+const DOWNLOADED_RUN: &str = "Downloaded code run";
 /// A repeat of the session's previous access within this window counts as
 /// the same access. Tools that re-open the same file in a loop would
 /// otherwise flood the feed.
@@ -76,6 +84,9 @@ pub struct Session {
     pub dropped_alerts: u64,
     /// The access that froze the session, while it is frozen.
     pub paused: Option<Access>,
+    /// Files `curl` or `wget` wrote in this session: normalized path →
+    /// (path as reported, when). Not rebuilt from the journal.
+    downloaded: HashMap<String, (String, i64)>,
     last: Option<(i32, AccessKind, String, i64)>,
 }
 
@@ -93,8 +104,26 @@ impl Session {
             alerts: Vec::new(),
             dropped_alerts: 0,
             paused: None,
+            downloaded: HashMap::new(),
             last: None,
         }
+    }
+
+    /// Remember that a download program wrote `path`, forgetting the oldest
+    /// once there are too many.
+    fn note_download(&mut self, path: &str, ts: i64) {
+        let key = normalized(path);
+        if self.downloaded.len() >= DOWNLOADS_CAP && !self.downloaded.contains_key(&key) {
+            let oldest = self
+                .downloaded
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                self.downloaded.remove(&oldest);
+            }
+        }
+        self.downloaded.insert(key, (path.to_string(), ts));
     }
 
     /// How much this session holds in memory, in entries.
@@ -224,6 +253,62 @@ impl Engine {
         self.pids.get(&pid).copied()
     }
 
+    /// Start a session for an agent Sentinel launched itself, so there is no
+    /// exec to see. It is named after the agent rule that matches, or the
+    /// program. Returns the events, already applied, to publish.
+    pub fn begin_session(
+        &mut self,
+        pid: i32,
+        ppid: i32,
+        executable: &str,
+        args: &[String],
+        cwd: Option<String>,
+        ts: i64,
+    ) -> Vec<LiveEvent> {
+        let agent = self
+            .config
+            .match_agent(executable, args)
+            .map(|m| m.name)
+            .unwrap_or_else(|| basename(executable).to_string());
+        let events = self.start_session(agent, pid, ppid, executable, args, cwd, ts, false);
+        for event in &events {
+            self.apply(event);
+        }
+        events.into()
+    }
+
+    /// A network connection by the session `pid` belongs to, reported by the
+    /// proxy rather than a sensor. `target` is `host:port`. A `hold` hit
+    /// flags a connection waiting for the user; it only shows as an alert,
+    /// since what waits is the connection, not the process.
+    pub fn connection(&mut self, ts: i64, pid: i32, target: &str, hold: Option<RuleHit>) -> Output {
+        let mut out = Output::default();
+        let Some(session_id) = self.session_of(pid) else {
+            return out;
+        };
+        let executable = self
+            .process(session_id, pid)
+            .map(|p| p.executable.clone())
+            .unwrap_or_default();
+        if let Some(access) = self.access_hit(
+            session_id,
+            ts,
+            pid,
+            &executable,
+            AccessKind::Connect,
+            target,
+            None,
+            false,
+            hold,
+        ) {
+            out.events.push(LiveEvent::Access(access));
+        }
+        for event in &out.events {
+            self.apply(event);
+        }
+        out
+    }
+
     /// Pick up processes that were running before Sentinel started.
     pub fn seed(&mut self, processes: &[RunningProcess]) -> Vec<LiveEvent> {
         let mut out = Vec::new();
@@ -300,7 +385,17 @@ impl Engine {
                     out.events.push(LiveEvent::ProcessStarted(process_info(
                         session_id, *pid, *ppid, executable, args, *ts,
                     )));
-                    if let Some(access) = self.access(
+                    // Running a file the session just downloaded: the file
+                    // is what the alert is about, so it carries the hit.
+                    let ran = self.downloaded_run(session_id, executable, args, cwd.as_deref());
+                    let hit = ran.as_ref().map(|_| RuleHit {
+                        rule: DOWNLOADED_RUN.to_string(),
+                        action: self.config.download_run_action(),
+                    });
+                    let direct = ran
+                        .as_deref()
+                        .is_some_and(|file| normalized(file) == normalized(executable));
+                    if let Some(access) = self.access_hit(
                         session_id,
                         *ts,
                         *pid,
@@ -309,9 +404,26 @@ impl Engine {
                         executable,
                         None,
                         false,
+                        hit.clone().filter(|_| direct),
                     ) {
                         out.freeze = self.freeze_request(&access);
                         out.events.push(LiveEvent::Access(access));
+                    }
+                    if let (Some(file), false) = (ran, direct) {
+                        if let Some(access) = self.access_hit(
+                            session_id,
+                            *ts,
+                            *pid,
+                            executable,
+                            AccessKind::Exec,
+                            &file,
+                            None,
+                            false,
+                            hit,
+                        ) {
+                            out.freeze = out.freeze.take().or_else(|| self.freeze_request(&access));
+                            out.events.push(LiveEvent::Access(access));
+                        }
                     }
                 } else if let Some(agent) = self.config.match_agent(executable, args) {
                     out.events.extend(self.start_session(
@@ -366,6 +478,16 @@ impl Engine {
                 };
                 for event in &out.events {
                     self.apply(event);
+                }
+                if detect::is_fetcher(executable) {
+                    let written = match kind {
+                        AccessKind::Write | AccessKind::Create => Some(path),
+                        AccessKind::Rename => to_path.as_ref(),
+                        _ => None,
+                    };
+                    if let (Some(file), Some(s)) = (written, self.sessions.get_mut(&session_id)) {
+                        s.note_download(file, *ts);
+                    }
                 }
                 let applied = out.events.len();
                 if let Some(access) = self.access(
@@ -604,6 +726,40 @@ impl Engine {
         ]
     }
 
+    /// The file this exec runs if the session downloaded it: the program
+    /// itself, or a script given to a shell or interpreter. Returns the path
+    /// as it was reported when downloaded.
+    fn downloaded_run(
+        &self,
+        session_id: SessionId,
+        executable: &str,
+        args: &[String],
+        cwd: Option<&str>,
+    ) -> Option<String> {
+        let downloaded = &self.sessions.get(&session_id)?.downloaded;
+        if downloaded.is_empty() {
+            return None;
+        }
+        if let Some((file, _)) = downloaded.get(&normalized(executable)) {
+            return Some(file.clone());
+        }
+        if !detect::is_runner(executable) && !args.first().is_some_and(|a| detect::is_runner(a)) {
+            return None;
+        }
+        args.iter()
+            .skip(1)
+            .filter(|a| !a.starts_with('-'))
+            .find_map(|a| {
+                let full = match cwd {
+                    Some(dir) if !is_absolute(a) => join(dir, a),
+                    _ => a.clone(),
+                };
+                downloaded
+                    .get(&normalized(&full))
+                    .map(|(file, _)| file.clone())
+            })
+    }
+
     /// Build the access for a file event, or `None` if it is noise or a
     /// repeat of the session's previous access.
     #[allow(clippy::too_many_arguments)]
@@ -618,6 +774,26 @@ impl Engine {
         to_path: Option<&str>,
         is_dir: bool,
     ) -> Option<Access> {
+        self.access_hit(
+            session_id, ts, pid, executable, kind, path, to_path, is_dir, None,
+        )
+    }
+
+    /// [`Engine::access`], also flagged with `extra` if that is stricter than
+    /// what the protected rules say about the path.
+    #[allow(clippy::too_many_arguments)]
+    fn access_hit(
+        &self,
+        session_id: SessionId,
+        ts: i64,
+        pid: i32,
+        executable: &str,
+        kind: AccessKind,
+        path: &str,
+        to_path: Option<&str>,
+        is_dir: bool,
+        extra: Option<RuleHit>,
+    ) -> Option<Access> {
         if path.is_empty() {
             return None;
         }
@@ -625,6 +801,13 @@ impl Engine {
             .config
             .protected(path)
             .or_else(|| to_path.and_then(|p| self.config.protected(p)));
+        let protected = match (protected, extra) {
+            (Some(hit), Some(extra)) if strictness(extra.action) > strictness(hit.action) => {
+                Some(extra)
+            }
+            (None, extra) => extra,
+            (hit, _) => hit,
+        };
         if protected.is_none()
             && self.config.ignored(path)
             && to_path.is_none_or(|p| self.config.ignored(p))
@@ -816,6 +999,36 @@ fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
+fn is_absolute(path: &str) -> bool {
+    path.starts_with('/') || path.as_bytes().get(1) == Some(&b':')
+}
+
+/// `path` relative to `dir`, with `.` and `..` applied.
+fn join(dir: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// A path as the same file is spelled everywhere: macOS reports `/tmp` as
+/// `/private/tmp`.
+fn normalized(path: &str) -> String {
+    match path.strip_prefix("/private") {
+        Some(rest) if ["/tmp", "/var", "/etc"].iter().any(|d| rest.starts_with(d)) => {
+            rest.to_string()
+        }
+        _ => path.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,6 +1075,63 @@ mod tests {
         }
     }
 
+    /// A file event from a given program (`file` is always `cat`).
+    fn file_by(ts: i64, pid: i32, exe: &str, kind: AccessKind, path: &str) -> SensorEvent {
+        SensorEvent::File {
+            ts,
+            pid,
+            ppid: 1,
+            executable: exe.into(),
+            kind,
+            path: path.into(),
+            to_path: None,
+            is_dir: false,
+            refused: false,
+        }
+    }
+
+    fn strict_engine() -> Engine {
+        let file = ConfigFile {
+            preset: crate::config::Preset::Strict,
+            ..Default::default()
+        };
+        Engine::new(Config::compile(file, HOME).unwrap())
+    }
+
+    /// The accesses in `out` on `path`.
+    fn accesses<'a>(out: &'a Output, path: &str) -> Vec<&'a Access> {
+        out.events
+            .iter()
+            .filter_map(|e| match e {
+                LiveEvent::Access(a) if a.path == path => Some(a),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Claude's child `pid` downloads `path` with curl.
+    fn download(e: &mut Engine, pid: i32, path: &str) {
+        e.handle(&SensorEvent::Fork {
+            ts: 1_100,
+            parent: 100,
+            child: pid,
+        });
+        e.handle(&exec(
+            1_101,
+            pid,
+            100,
+            "/usr/bin/curl",
+            &["curl", "-o", path, "https://example.com/r.sh"],
+        ));
+        e.handle(&file_by(
+            1_150,
+            pid,
+            "/usr/bin/curl",
+            AccessKind::Write,
+            path,
+        ));
+    }
+
     fn start_claude(e: &mut Engine) -> SessionId {
         let out = e.handle(&exec(1_000, 100, 50, CLAUDE, &["claude"]));
         match &out.events[0] {
@@ -905,6 +1175,234 @@ mod tests {
             .processes
             .contains("claude"));
         assert!(s.paths["/Users/me/code/app/src"].is_dir);
+    }
+
+    #[test]
+    fn running_a_downloaded_file_alerts_on_that_file() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        download(&mut e, 101, "/tmp/.r");
+        e.handle(&SensorEvent::Fork {
+            ts: 1_200,
+            parent: 100,
+            child: 102,
+        });
+        let out = e.handle(&exec(1_201, 102, 100, "/bin/sh", &["sh", "/tmp/.r"]));
+        assert!(out.freeze.is_none(), "standard only alerts");
+        let ran = accesses(&out, "/tmp/.r");
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].kind, AccessKind::Exec);
+        let hit = ran[0].protected.as_ref().unwrap();
+        assert_eq!(
+            (hit.rule.as_str(), hit.action),
+            ("Downloaded code run", RuleAction::Alert)
+        );
+        // The shell itself is not marked.
+        assert!(accesses(&out, "/bin/sh")[0].protected.is_none());
+
+        let s = e.session(&id).unwrap();
+        assert_eq!(s.alerts.len(), 1);
+        assert_eq!(
+            s.paths["/tmp/.r"].protected.as_deref(),
+            Some("Downloaded code run")
+        );
+        assert!(s.paths["/bin/sh"].protected.is_none());
+    }
+
+    #[test]
+    fn strict_pauses_on_downloaded_code() {
+        let mut e = strict_engine();
+        start_claude(&mut e);
+        download(&mut e, 101, "/tmp/.r");
+        e.handle(&SensorEvent::Fork {
+            ts: 1_200,
+            parent: 100,
+            child: 102,
+        });
+        let out = e.handle(&exec(
+            1_201,
+            102,
+            100,
+            "/bin/bash",
+            &["bash", "-e", "/tmp/.r"],
+        ));
+        let freeze = out.freeze.expect("strict pauses");
+        assert_eq!(freeze.access.path, "/tmp/.r");
+        assert!(freeze.pids.contains(&102));
+    }
+
+    #[test]
+    fn downloaded_files_are_matched_by_relative_and_private_paths() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        // Written in the folder the shell later runs in.
+        download(&mut e, 101, "/Users/me/code/app/i.sh");
+        for (pid, args) in [(102, &["sh", "i.sh"][..]), (103, &["bash", "./i.sh"][..])] {
+            let out = e.handle(&exec(1_300 + i64::from(pid), pid, 100, "/bin/sh", args));
+            let ran = accesses(&out, "/Users/me/code/app/i.sh");
+            assert_eq!(ran.len(), 1, "{args:?}");
+            assert!(ran[0].protected.is_some(), "{args:?}");
+        }
+        // macOS reports /tmp as /private/tmp.
+        download(&mut e, 104, "/private/tmp/x");
+        let out = e.handle(&exec(1_400, 105, 100, "/bin/sh", &["sh", "/tmp/x"]));
+        let ran = accesses(&out, "/private/tmp/x");
+        assert_eq!(ran.len(), 1);
+        assert!(ran[0].protected.is_some());
+        assert_eq!(e.session(&id).unwrap().alerts.len(), 3);
+    }
+
+    #[test]
+    fn a_downloaded_program_run_directly_carries_the_hit() {
+        let mut e = engine();
+        start_claude(&mut e);
+        download(&mut e, 101, "/tmp/payload");
+        let out = e.handle(&exec(1_300, 102, 100, "/tmp/payload", &["payload"]));
+        let ran = accesses(&out, "/tmp/payload");
+        assert_eq!(ran.len(), 1, "one access, not two");
+        assert!(ran[0].protected.is_some());
+    }
+
+    #[test]
+    fn running_something_else_is_not_flagged() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        // Nothing downloaded yet.
+        let out = e.handle(&exec(1_050, 99, 100, "/bin/sh", &["sh", "/tmp/.r"]));
+        assert!(accesses(&out, "/tmp/.r").is_empty());
+        download(&mut e, 101, "/tmp/.r");
+        // A different file, a non-interpreter, and `-c` text are all fine.
+        for (pid, exe, args) in [
+            (102, "/bin/sh", &["sh", "build.sh"][..]),
+            (103, "/bin/cat", &["cat", "/tmp/.r"][..]),
+            (104, "/bin/sh", &["sh", "-c", "echo hi"][..]),
+        ] {
+            let out = e.handle(&exec(1_300 + i64::from(pid), pid, 100, exe, args));
+            assert!(out.freeze.is_none());
+        }
+        assert!(e.session(&id).unwrap().alerts.is_empty());
+    }
+
+    #[test]
+    fn only_download_programs_in_a_session_count_as_downloads() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        e.handle(&SensorEvent::Fork {
+            ts: 1_100,
+            parent: 100,
+            child: 101,
+        });
+        e.handle(&exec(1_101, 101, 100, "/usr/bin/git", &["git", "pull"]));
+        e.handle(&file_by(
+            1_150,
+            101,
+            "/usr/bin/git",
+            AccessKind::Write,
+            "/tmp/x",
+        ));
+        // curl outside any session.
+        e.handle(&file_by(
+            1_160,
+            900,
+            "/usr/bin/curl",
+            AccessKind::Write,
+            "/tmp/y",
+        ));
+        for (pid, file) in [(102, "/tmp/x"), (103, "/tmp/y")] {
+            let out = e.handle(&exec(1_200, pid, 100, "/bin/sh", &["sh", file]));
+            assert!(accesses(&out, file).is_empty(), "{file}");
+        }
+        assert!(e.session(&id).unwrap().alerts.is_empty());
+    }
+
+    #[test]
+    fn remembered_downloads_are_capped_and_forget_the_oldest() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        for i in 0..(DOWNLOADS_CAP as i64 + 10) {
+            e.handle(&file_by(
+                2_000 + i,
+                100,
+                "/usr/bin/curl",
+                AccessKind::Write,
+                &format!("/tmp/d{i}"),
+            ));
+        }
+        assert_eq!(e.session(&id).unwrap().downloaded.len(), DOWNLOADS_CAP);
+        let out = e.handle(&exec(9_000, 101, 100, "/bin/sh", &["sh", "/tmp/d0"]));
+        assert!(accesses(&out, "/tmp/d0").is_empty(), "oldest was forgotten");
+        let out = e.handle(&exec(9_001, 102, 100, "/bin/sh", &["sh", "/tmp/d73"]));
+        assert_eq!(accesses(&out, "/tmp/d73").len(), 1);
+    }
+
+    #[test]
+    fn a_launched_agent_gets_a_session_and_connections_are_recorded() {
+        let mut e = engine();
+        let events = e.begin_session(
+            200,
+            1,
+            "/opt/bin/mytool",
+            &["mytool".to_string(), "--go".to_string()],
+            Some("/Users/me/code/app".into()),
+            5_000,
+        );
+        let id = match &events[0] {
+            LiveEvent::SessionStarted(info) => {
+                assert_eq!(
+                    info.agent, "mytool",
+                    "no rule matches: named after the program"
+                );
+                info.id
+            }
+            other => panic!("expected a session, got {other:?}"),
+        };
+        assert_eq!(e.session_of(200), Some(id));
+
+        let out = e.connection(5_100, 200, "api.example.com:443", None);
+        assert!(out.freeze.is_none());
+        let [LiveEvent::Access(a)] = &out.events[..] else {
+            panic!("one access expected: {:?}", out.events);
+        };
+        assert_eq!(
+            (a.kind, a.path.as_str()),
+            (AccessKind::Connect, "api.example.com:443")
+        );
+        assert!(a.protected.is_none());
+
+        let hold = RuleHit {
+            rule: "Unknown outbound host".into(),
+            action: RuleAction::Pause,
+        };
+        let out = e.connection(5_200, 200, "evil.example:443", Some(hold));
+        assert!(
+            out.freeze.is_none(),
+            "a held connection doesn't freeze the process"
+        );
+        let s = e.session(&id).unwrap();
+        assert_eq!(s.alerts.len(), 1);
+        assert_eq!(
+            s.paths["evil.example:443"].protected.as_deref(),
+            Some("Unknown outbound host")
+        );
+        assert_eq!(
+            s.paths["api.example.com:443"].counts[&AccessKind::Connect],
+            1
+        );
+        // A pid outside any session is ignored.
+        assert!(e
+            .connection(5_300, 999, "x.example:443", None)
+            .events
+            .is_empty());
+    }
+
+    #[test]
+    fn a_launched_agent_that_matches_a_rule_takes_its_name() {
+        let mut e = engine();
+        let events = e.begin_session(300, 1, CLAUDE, &["claude".to_string()], None, 1_000);
+        let LiveEvent::SessionStarted(info) = &events[0] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(info.agent, "Claude Code");
     }
 
     #[test]
