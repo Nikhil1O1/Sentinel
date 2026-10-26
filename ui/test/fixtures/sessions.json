@@ -1,0 +1,60 @@
+[
+  {
+    "agent": "Codex",
+    "alerts": 0,
+    "command": [
+      "codex"
+    ],
+    "cwd": "/Users/me/code",
+    "ended_at": 0,
+    "executable": "/usr/local/bin/codex",
+    "id": "00000000-0000-7000-8000-000000000001",
+    "joined_late": false,
+    "live_processes": 0,
+    "paths": 1,
+    "paused": null,
+    "processes": 1,
+    "root_pid": 200,
+    "started_at": 0,
+    "totals": {
+      "read": 1
+    }
+  },
+  {
+    "agent": "Claude Code",
+    "alerts": 4,
+    "command": [
+      "claude"
+    ],
+    "cwd": "/Users/me/code",
+    "ended_at": null,
+    "executable": "/usr/local/bin/claude",
+    "id": "00000000-0000-7000-8000-000000000002",
+    "joined_late": false,
+    "live_processes": 1,
+    "paths": 7,
+    "paused": {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/clients/b",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "pause",
+        "rule": "Clients"
+      },
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    "processes": 2,
+    "root_pid": 100,
+    "started_at": 0,
+    "totals": {
+      "connect": 1,
+      "exec": 1,
+      "read": 4,
+      "write": 1
+    }
+  }
+]

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PathEntry } from "../src/lib/api.ts";
-import { buildTree, visibleRows, windowOf } from "../src/lib/tree.ts";
+import { buildTree, isConnection, visibleRows, windowOf } from "../src/lib/tree.ts";
 
 function entry(path: string, protectedBy: string | null = null): PathEntry {
   return { path, counts: { read: 1 }, first_ts: 1, last_ts: 1, is_dir: false, protected: protectedBy, processes: [] };
@@ -40,4 +40,11 @@ test("a listing of / stays when everything else is under one folder", () => {
   assert.equal(root.path, "");
   assert.equal(root.own?.path, "/");
   assert.deepEqual(names(visibleRows(root, false, new Map())), ["", "Users/n", "a.ts", "b.ts"]);
+});
+
+test("connections are told apart from files and folders", () => {
+  const connection: PathEntry = { ...entry("example.com:443"), counts: { connect: 2 } };
+  assert.equal(isConnection(connection), true);
+  assert.equal(isConnection(entry("/a/x.ts")), false);
+  assert.equal(isConnection({ ...entry("/a"), counts: { list: 1, exec: 1 } }), false);
 });

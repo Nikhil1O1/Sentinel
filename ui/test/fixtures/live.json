@@ -1,0 +1,81 @@
+[
+  {
+    "is_dir": false,
+    "kind": "exec",
+    "path": "/bin/sh",
+    "pid": 101,
+    "process": "sh",
+    "protected": null,
+    "session_id": "00000000-0000-7000-8000-000000000002",
+    "to_path": null,
+    "ts": 0,
+    "type": "access"
+  },
+  {
+    "pid": 101,
+    "session_id": "00000000-0000-7000-8000-000000000002",
+    "ts": 0,
+    "type": "process_exited"
+  },
+  {
+    "command": [
+      "claude"
+    ],
+    "executable": "/usr/local/bin/claude",
+    "exited_at": null,
+    "pid": 100,
+    "ppid": 1,
+    "session_id": "00000000-0000-7000-8000-000000000002",
+    "started_at": 0,
+    "type": "process_started"
+  },
+  {
+    "message": "fixtures",
+    "running": true,
+    "type": "sensor_status"
+  },
+  {
+    "session_id": "00000000-0000-7000-8000-000000000001",
+    "ts": 0,
+    "type": "session_ended"
+  },
+  {
+    "access": {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/clients/a",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "pause",
+        "rule": "Clients"
+      },
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    "session_id": "00000000-0000-7000-8000-000000000002",
+    "ts": 0,
+    "type": "session_paused"
+  },
+  {
+    "how": "resumed",
+    "session_id": "00000000-0000-7000-8000-000000000002",
+    "ts": 0,
+    "type": "session_resumed"
+  },
+  {
+    "agent": "Claude Code",
+    "command": [
+      "claude"
+    ],
+    "cwd": "/Users/me/code",
+    "ended_at": null,
+    "executable": "/usr/local/bin/claude",
+    "id": "00000000-0000-7000-8000-000000000002",
+    "joined_late": false,
+    "root_pid": 100,
+    "started_at": 0,
+    "type": "session_started"
+  }
+]

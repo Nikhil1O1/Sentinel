@@ -1,0 +1,308 @@
+{
+  "alerts": [
+    {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/Users/me/.aws/credentials",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "alert",
+        "rule": "Cloud credentials"
+      },
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/Users/me/.ssh/id_rsa",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "alert",
+        "rule": "SSH keys"
+      },
+      "refused": true,
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/clients/a",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "pause",
+        "rule": "Clients"
+      },
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/clients/b",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "pause",
+        "rule": "Clients"
+      },
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    }
+  ],
+  "paths": [
+    {
+      "counts": {
+        "read": 1
+      },
+      "first_ts": 0,
+      "is_dir": false,
+      "last_ts": 0,
+      "path": "/Users/me/.aws/credentials",
+      "processes": [
+        "claude"
+      ],
+      "protected": "Cloud credentials"
+    },
+    {
+      "counts": {
+        "read": 1
+      },
+      "first_ts": 0,
+      "is_dir": false,
+      "last_ts": 0,
+      "path": "/Users/me/.ssh/id_rsa",
+      "processes": [
+        "claude"
+      ],
+      "protected": "SSH keys",
+      "refused": true
+    },
+    {
+      "counts": {
+        "write": 1
+      },
+      "first_ts": 0,
+      "is_dir": false,
+      "last_ts": 0,
+      "path": "/Users/me/code/app.ts",
+      "processes": [
+        "sh"
+      ],
+      "protected": null
+    },
+    {
+      "counts": {
+        "exec": 1
+      },
+      "first_ts": 0,
+      "is_dir": false,
+      "last_ts": 0,
+      "path": "/bin/sh",
+      "processes": [
+        "sh"
+      ],
+      "protected": null
+    },
+    {
+      "counts": {
+        "read": 1
+      },
+      "first_ts": 0,
+      "is_dir": false,
+      "last_ts": 0,
+      "path": "/clients/a",
+      "processes": [
+        "claude"
+      ],
+      "protected": "Clients"
+    },
+    {
+      "counts": {
+        "read": 1
+      },
+      "first_ts": 0,
+      "is_dir": false,
+      "last_ts": 0,
+      "path": "/clients/b",
+      "processes": [
+        "claude"
+      ],
+      "protected": "Clients"
+    },
+    {
+      "counts": {
+        "connect": 1
+      },
+      "first_ts": 0,
+      "is_dir": false,
+      "last_ts": 0,
+      "path": "api.example.com:443",
+      "processes": [
+        "claude"
+      ],
+      "protected": null
+    }
+  ],
+  "processes": [
+    {
+      "command": [
+        "claude"
+      ],
+      "executable": "/usr/local/bin/claude",
+      "exited_at": null,
+      "pid": 100,
+      "ppid": 1,
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "started_at": 0
+    },
+    {
+      "command": [
+        "sh"
+      ],
+      "executable": "/bin/sh",
+      "exited_at": 0,
+      "pid": 101,
+      "ppid": 100,
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "started_at": 0
+    }
+  ],
+  "recent": [
+    {
+      "is_dir": false,
+      "kind": "connect",
+      "path": "api.example.com:443",
+      "pid": 100,
+      "process": "claude",
+      "protected": null,
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/clients/b",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "pause",
+        "rule": "Clients"
+      },
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/clients/a",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "pause",
+        "rule": "Clients"
+      },
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/Users/me/.ssh/id_rsa",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "alert",
+        "rule": "SSH keys"
+      },
+      "refused": true,
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    {
+      "is_dir": false,
+      "kind": "write",
+      "path": "/Users/me/code/app.ts",
+      "pid": 101,
+      "process": "sh",
+      "protected": null,
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/Users/me/.aws/credentials",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "alert",
+        "rule": "Cloud credentials"
+      },
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    {
+      "is_dir": false,
+      "kind": "exec",
+      "path": "/bin/sh",
+      "pid": 101,
+      "process": "sh",
+      "protected": null,
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    }
+  ],
+  "summary": {
+    "agent": "Claude Code",
+    "alerts": 4,
+    "command": [
+      "claude"
+    ],
+    "cwd": "/Users/me/code",
+    "ended_at": null,
+    "executable": "/usr/local/bin/claude",
+    "id": "00000000-0000-7000-8000-000000000002",
+    "joined_late": false,
+    "live_processes": 1,
+    "paths": 7,
+    "paused": {
+      "is_dir": false,
+      "kind": "read",
+      "path": "/clients/b",
+      "pid": 100,
+      "process": "claude",
+      "protected": {
+        "action": "pause",
+        "rule": "Clients"
+      },
+      "session_id": "00000000-0000-7000-8000-000000000002",
+      "to_path": null,
+      "ts": 0
+    },
+    "processes": 2,
+    "root_pid": 100,
+    "started_at": 0,
+    "totals": {
+      "connect": 1,
+      "exec": 1,
+      "read": 4,
+      "write": 1
+    }
+  }
+}

@@ -1,10 +1,13 @@
 // Types mirror the JSON from the `sentinel` web API (sentinel-model and
 // sentinel-core); keep them in sync with the Rust side.
 
-export type AccessKind = "list" | "read" | "write" | "create" | "delete" | "rename" | "exec";
+export type AccessKind = "list" | "read" | "write" | "create" | "delete" | "rename" | "exec" | "connect";
 export type RuleAction = "alert" | "pause" | "block";
 
-export const KINDS: AccessKind[] = ["list", "read", "write", "create", "delete", "rename", "exec"];
+export const KINDS: AccessKind[] = ["list", "read", "write", "create", "delete", "rename", "exec", "connect"];
+
+/** The kinds that act on files and folders, as opposed to `connect`, whose path is `host:port`. */
+export const FILE_KINDS: AccessKind[] = KINDS.filter((k) => k !== "connect");
 
 export interface RuleHit {
   rule: string;
@@ -76,7 +79,7 @@ export interface SessionDetail {
 }
 
 export interface Status {
-  mode: "live" | "replay" | "demo" | "journal";
+  mode: "live" | "replay" | "demo" | "journal" | "run";
   watching: boolean;
   message: string | null;
   freeze_enabled: boolean;
@@ -85,12 +88,24 @@ export interface Status {
   platform: string;
 }
 
+/** A network connection `sentinel run` is holding until it is allowed or refused. */
+export interface HeldConnection {
+  id: number;
+  /** `host:port`. */
+  target: string;
+  session_id: string;
+  since: number;
+}
+
 export interface Rules {
   home: string;
   replace_defaults: boolean;
+  preset: "standard" | "strict";
   agent: { name: string; match: string[] }[];
   protect: { name: string; paths: string[]; except: string[]; action: RuleAction }[];
   ignore: string[];
+  /** What an agent started with `sentinel run` may reach. */
+  network: { allow: string[] };
 }
 
 export type LiveEvent =
@@ -120,6 +135,12 @@ export const api = {
   session: (id: string) => getJson<SessionDetail>(`/api/sessions/${id}`),
   alerts: () => getJson<Access[]>("/api/alerts"),
   rules: () => getJson<Rules>("/api/rules"),
+  connections: () => getJson<HeldConnection[]>("/api/connections"),
+  /** Let a held connection through, or refuse it (and the host for the rest of the run). */
+  async answerConnection(id: number, verdict: "allow" | "deny") {
+    const res = await fetch(`/api/connections/${id}/${verdict}`, { method: "POST", credentials: "same-origin" });
+    if (!res.ok) throw new Error(await res.text());
+  },
   /** Resume or kill the pause on the access at `pausedAt`; refused if the session has since paused on another. */
   async release(id: string, how: "resume" | "kill", pausedAt: number) {
     const res = await fetch(`/api/sessions/${id}/${how}?paused_at=${pausedAt}`, { method: "POST", credentials: "same-origin" });

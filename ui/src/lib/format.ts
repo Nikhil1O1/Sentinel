@@ -34,3 +34,8 @@ export function duration(from: number, to: number): string {
 export function n(value: number | undefined): string {
   return (value ?? 0).toLocaleString();
 }
+
+/** A formatted count with its noun: "1 path", "1,204 paths". */
+export function count(value: number, one: string, many = one + "s"): string {
+  return `${n(value)} ${value === 1 ? one : many}`;
+}

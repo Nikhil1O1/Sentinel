@@ -17,3 +17,13 @@ body,
 body {
   @apply bg-white text-[13px] text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100;
 }
+
+/* Keyboard focus is visible everywhere; mouse clicks don't draw a ring. */
+:focus-visible {
+  outline: 2px solid var(--color-zinc-900);
+  outline-offset: 2px;
+}
+
+.dark :focus-visible {
+  outline-color: var(--color-white);
+}

@@ -1,0 +1,17 @@
+{
+  "access_kinds": [
+    "list",
+    "read",
+    "write",
+    "create",
+    "delete",
+    "rename",
+    "exec",
+    "connect"
+  ],
+  "rule_actions": [
+    "alert",
+    "pause",
+    "block"
+  ]
+}

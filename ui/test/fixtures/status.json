@@ -1,0 +1,9 @@
+{
+  "freeze_enabled": false,
+  "message": "fixtures",
+  "mode": "demo",
+  "platform": "test-os",
+  "unparsed": 0,
+  "version": "0.0.0",
+  "watching": true
+}

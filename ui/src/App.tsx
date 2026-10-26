@@ -1,19 +1,13 @@
 import { KeyRound, ShieldCheck, WifiOff } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { coalesce } from "./lib/coalesce";
-import { api, NotFound, Unauthorized, type Access, type LiveEvent, type Rules, type SessionDetail, type SessionSummary, type Status } from "./lib/api";
+import { parseRoute, sessionHash } from "./lib/route";
+import { api, NotFound, Unauthorized, type Access, type HeldConnection, type LiveEvent, type Rules, type SessionDetail, type SessionSummary, type Status } from "./lib/api";
 import { Sidebar, type Route } from "./components/Sidebar";
+import { HeldBanner } from "./components/HeldBanner";
 import { SessionView } from "./views/SessionView";
 import { AlertsView } from "./views/AlertsView";
 import { RulesView } from "./views/RulesView";
-
-function parseRoute(hash: string): Route {
-  const [, view, id] = hash.replace(/^#/, "").split("/");
-  if (view === "session" && id) return { view: "session", id };
-  if (view === "alerts") return { view: "alerts" };
-  if (view === "rules") return { view: "rules" };
-  return { view: "home" };
-}
 
 export default function App() {
   const [route, setRoute] = useState<Route>(() => parseRoute(location.hash));
@@ -22,6 +16,8 @@ export default function App() {
   // "missing": the server doesn't have this session (dropped or rotated out).
   const [detail, setDetail] = useState<SessionDetail | "missing" | null>(null);
   const [alerts, setAlerts] = useState<Access[]>([]);
+  // Connections `sentinel run` is holding for an answer.
+  const [held, setHeld] = useState<HeldConnection[]>([]);
   const [rules, setRules] = useState<Rules | null>(null);
   const [locked, setLocked] = useState(false);
   // The last request couldn't reach Sentinel at all.
@@ -56,6 +52,7 @@ export default function App() {
     guard(api.sessions(), setSessions);
     guard(api.alerts(), setAlerts);
     guard(api.status(), setStatus);
+    guard(api.connections(), setHeld);
   }, [guard]);
 
   const refreshDetail = useCallback(() => {
@@ -82,18 +79,28 @@ export default function App() {
     guard(api.rules(), setRules);
   }, [refreshList, guard]);
 
+  // Keyed on the session, not the route: switching tabs within one session must not reload it.
+  const routeKey = route.view === "session" ? route.id : route.view;
   useEffect(() => {
     setDetail(null);
     refreshDetail();
-  }, [route, refreshDetail]);
+  }, [routeKey, refreshDetail]);
+
+  // A held connection that times out, or is answered elsewhere, sends no event.
+  const waiting = held.length > 0;
+  useEffect(() => {
+    if (!waiting || locked) return;
+    const poll = setInterval(refreshList, 3_000);
+    return () => clearInterval(poll);
+  }, [waiting, locked, refreshList]);
 
   // Open the newest running session when nothing is selected.
   useEffect(() => {
     if (route.view === "home" && sessions.length > 0) {
       const pick = sessions.find((s) => s.paused) ?? sessions.find((s) => s.ended_at === null) ?? sessions[0];
-      location.replace(`#/session/${pick.id}`);
+      location.replace(sessionHash(pick.id));
     }
-  }, [route, sessions]);
+  }, [route.view, sessions]);
 
   // Live updates: coalesce bursts into one refetch, at least once a second or
   // so while an agent keeps busy.
@@ -124,21 +131,33 @@ export default function App() {
     };
   }, [locked, refreshList, refreshDetail]);
 
-  if (locked) return <Locked />;
-  const home = rules?.home ?? null;
   // Every session's own count: the alerts list itself is capped.
   const alertCount = sessions.reduce((sum, s) => sum + s.alerts, 0);
 
+  // The tab title says where you are, and shows protected hits when the page is in the background.
+  useEffect(() => {
+    const place =
+      route.view === "session" && detail && detail !== "missing" ? detail.summary.agent : route.view === "alerts" ? "Protected hits" : route.view === "rules" ? "Rules" : null;
+    document.title = `${alertCount > 0 ? `(${alertCount.toLocaleString()}) ` : ""}${place ? `${place} · ` : ""}Sentinel`;
+  }, [route, detail, alertCount]);
+
+  if (locked) return <Locked />;
+  const home = rules?.home ?? null;
+
   return (
     <div className="flex h-full">
+      <a href="#main" onClick={(e) => { e.preventDefault(); document.getElementById("main")?.focus(); }} className="sr-only rounded-lg bg-white px-3 py-2 font-medium text-zinc-900 focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
+        Skip to content
+      </a>
       <Sidebar status={status} offline={offline} sessions={sessions} route={route} alertCount={alertCount} />
-      <main className="flex min-w-0 flex-1 flex-col">
+      <main id="main" tabIndex={-1} className="flex min-w-0 flex-1 flex-col outline-none">
         {offline && (
-          <div className="flex items-center gap-2 border-b border-rose-200 bg-rose-50 px-6 py-2 text-[13px] text-rose-800 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200">
+          <div role="status" className="flex items-center gap-2 border-b border-rose-200 bg-rose-50 px-6 py-2 text-[13px] text-rose-800 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-200">
             <WifiOff className="size-4 shrink-0" />
             Can't reach Sentinel. What's shown here may be out of date until it reconnects.
           </div>
         )}
+        <HeldBanner held={held} agentOf={(id) => sessions.find((s) => s.id === id)?.agent ?? "An AI tool"} offline={offline} onAnswered={refreshList} />
         <div className="flex min-h-0 min-w-0 flex-1">
           {route.view === "alerts" && <AlertsView alerts={alerts} total={alertCount} sessions={sessions} home={home} />}
           {route.view === "rules" && <RulesView rules={rules} />}
@@ -146,7 +165,7 @@ export default function App() {
             (detail === "missing" ? (
               <Empty text="Sentinel doesn't have this session. Finished sessions are dropped once there are more than 500, or when their history rotates out." />
             ) : detail ? (
-              <SessionView detail={detail} home={home} status={status} offline={offline} now={now} onChanged={refreshAll} />
+              <SessionView detail={detail} tab={route.tab} home={home} status={status} offline={offline} now={now} onChanged={refreshAll} />
             ) : (
               <Empty text="Loading session…" />
             ))}

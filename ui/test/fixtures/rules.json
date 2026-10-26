@@ -1,0 +1,232 @@
+{
+  "agent": [
+    {
+      "match": [
+        "claude",
+        "**/.local/share/claude/versions/*",
+        "**/@anthropic-ai/claude-code/**"
+      ],
+      "name": "Claude Code"
+    },
+    {
+      "match": [
+        "agy"
+      ],
+      "name": "Antigravity"
+    },
+    {
+      "match": [
+        "codex",
+        "**/@openai/codex/**"
+      ],
+      "name": "Codex"
+    },
+    {
+      "match": [
+        "gemini",
+        "**/@google/gemini-cli/**"
+      ],
+      "name": "Gemini CLI"
+    },
+    {
+      "match": [
+        "cursor-agent"
+      ],
+      "name": "Cursor Agent"
+    },
+    {
+      "match": [
+        "aider"
+      ],
+      "name": "Aider"
+    },
+    {
+      "match": [
+        "opencode"
+      ],
+      "name": "opencode"
+    },
+    {
+      "match": [
+        "/Applications/ChatGPT.app/**"
+      ],
+      "name": "ChatGPT"
+    },
+    {
+      "match": [
+        "/Applications/Claude.app/**"
+      ],
+      "name": "Claude"
+    }
+  ],
+  "home": "/Users/me",
+  "ignore": [
+    "/System/**",
+    "/usr/lib/**",
+    "/usr/libexec/**",
+    "/usr/share/**",
+    "/Library/Apple/**",
+    "/Library/Preferences/**",
+    "/private/var/db/**",
+    "/private/var/folders/**",
+    "/private/var/run/**",
+    "/private/etc/**",
+    "/dev/**",
+    "/proc/**",
+    "/sys/**",
+    "/lib/**",
+    "/lib64/**",
+    "/usr/lib64/**",
+    "/etc/ld.so.cache",
+    "/etc/nsswitch.conf",
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/localtime",
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/etc/host.conf",
+    "~/.cache/**",
+    "?:/Windows/**",
+    "?:/ProgramData/Microsoft/**",
+    "~/AppData/Local/Microsoft/Windows/**",
+    "/Applications/*.app/Contents/**",
+    "/opt/homebrew/Cellar/**",
+    "/opt/homebrew/lib/**",
+    "/opt/homebrew/share/**",
+    "~/Library/Caches/**",
+    "~/Library/Preferences/**",
+    "~/.local/share/claude/**",
+    "**/.git/objects/**"
+  ],
+  "network": {
+    "allow": []
+  },
+  "preset": "standard",
+  "protect": [
+    {
+      "action": "alert",
+      "except": [
+        "~/.ssh/known_hosts"
+      ],
+      "name": "SSH keys",
+      "paths": [
+        "~/.ssh/**"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "name": "Cloud credentials",
+      "paths": [
+        "~/.aws/**",
+        "~/.config/gcloud/**",
+        "~/.azure/**",
+        "~/.kube/config",
+        "~/.docker/config.json"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [
+        "**/.env.example",
+        "**/.env.sample",
+        "**/.env.template"
+      ],
+      "name": "Environment files",
+      "paths": [
+        "**/.env",
+        "**/.env.*"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "name": "Private keys",
+      "paths": [
+        "**/*.pem",
+        "**/*.p12",
+        "**/*.pfx",
+        "**/id_rsa",
+        "**/id_ed25519",
+        "**/id_ecdsa"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "name": "Registry and git tokens",
+      "paths": [
+        "~/.npmrc",
+        "~/.pypirc",
+        "~/.netrc",
+        "~/.git-credentials",
+        "~/.config/gh/hosts.yml"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "name": "Keychains and password stores",
+      "paths": [
+        "~/Library/Keychains/**",
+        "~/.local/share/keyrings/**",
+        "~/.password-store/**",
+        "~/.gnupg/**"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "name": "Windows credentials",
+      "paths": [
+        "~/AppData/Roaming/Microsoft/Credentials/**",
+        "~/AppData/Local/Microsoft/Credentials/**",
+        "~/AppData/Roaming/Microsoft/Protect/**",
+        "~/AppData/Local/Microsoft/Vault/**"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "name": "System credentials",
+      "paths": [
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/sudoers",
+        "/etc/sudoers.d/**",
+        "/etc/ssh/ssh_host_*_key"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "name": "Browser profiles",
+      "paths": [
+        "~/Library/Application Support/Google/Chrome/**",
+        "~/Library/Application Support/BraveSoftware/**",
+        "~/Library/Application Support/Microsoft Edge/**",
+        "~/Library/Application Support/Firefox/**",
+        "~/Library/Safari/**",
+        "~/Library/Cookies/**",
+        "~/.config/google-chrome/**",
+        "~/.config/chromium/**",
+        "~/.config/BraveSoftware/**",
+        "~/.mozilla/**",
+        "~/snap/firefox/**",
+        "~/AppData/Local/Google/Chrome/User Data/**",
+        "~/AppData/Local/Microsoft/Edge/User Data/**",
+        "~/AppData/Local/BraveSoftware/**",
+        "~/AppData/Roaming/Mozilla/Firefox/**"
+      ]
+    },
+    {
+      "action": "pause",
+      "except": [],
+      "name": "Clients",
+      "paths": [
+        "/clients/**"
+      ]
+    }
+  ],
+  "replace_defaults": false
+}

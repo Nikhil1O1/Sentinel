@@ -17,6 +17,11 @@ export interface TreeNode {
 
 export type TreeFilter = "all" | "changes" | "protected";
 
+/** A network connection (`host:port`) rather than a file or folder. */
+export function isConnection(entry: PathEntry): boolean {
+  return (entry.counts.connect ?? 0) > 0;
+}
+
 const CHANGE_KINDS: AccessKind[] = ["write", "create", "delete", "rename"];
 
 export function keep(entry: PathEntry, filter: TreeFilter, query: string): boolean {
