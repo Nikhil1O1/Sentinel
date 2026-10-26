@@ -1,0 +1,48 @@
+[package]
+name = "sentinel-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sentinel-core = { path = "../crates/sentinel-core" }
+sentinel-model = { path = "../crates/sentinel-model" }
+sentinel-sensor = { path = "../crates/sentinel-sensor" }
+toml = "1.0.7"
+
+# Not part of the main workspace: it needs a nightly toolchain.
+[workspace]
+
+[[bin]]
+name = "eslogger_line"
+path = "fuzz_targets/eslogger_line.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "eslogger_stream"
+path = "fuzz_targets/eslogger_stream.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "redact"
+path = "fuzz_targets/redact.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "config_toml"
+path = "fuzz_targets/config_toml.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "journal_load"
+path = "fuzz_targets/journal_load.rs"
+test = false
+doc = false

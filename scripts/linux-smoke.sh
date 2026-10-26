@@ -6,12 +6,22 @@
 #     "apt-get -qq update && apt-get -qq install -y python3 curl procps && /src/scripts/linux-smoke.sh"
 #
 # A fake agent reads files, touches a block rule and a pause rule; the script
-# prints what Sentinel recorded and resumes the agent each time it is frozen.
+# resumes the agent each time it is frozen and checks what Sentinel recorded.
+# Every check prints PASS or FAIL, and the exit status is the number of FAILs.
 set -u
 cd /src
 export CARGO_TARGET_DIR=/cache/target
+FAILS=0
+# check NAME COMMAND: passes if COMMAND (evaluated by the shell) succeeds.
+check() {
+  if eval "$2"; then echo "PASS: $1"; else echo "FAIL: $1"; FAILS=$((FAILS + 1)); fi
+}
 cargo build -q -p sentinel-cli 2>&1 | tail -5
-cargo test -q -p sentinel-sensor -p sentinel-core 2>&1 | grep -E "test result|FAILED|panicked"
+check "sentinel builds" '[ -x "$CARGO_TARGET_DIR/debug/sentinel" ]'
+# As root, so the fanotify tests that need privileges run too.
+UNIT=$(cargo test -q -p sentinel-sensor -p sentinel-core 2>&1)
+echo "$UNIT" | grep -E "test result|FAILED|panicked"
+check "sensor and core unit tests pass" '! echo "$UNIT" | grep -qE "FAILED|panicked|error(\[|:)"'
 B=$CARGO_TARGET_DIR/debug/sentinel
 mkdir -p /root/.config/sentinel /root/secret /srv/proj /srv/clients/acme
 echo "top secret" > /root/secret/key
@@ -47,42 +57,76 @@ cat /tmp/watch.log
 # Mounted after Sentinel started.
 mkdir -p /mnt/late && mount -t tmpfs late /mnt/late && echo late > /mnt/late/f.txt
 echo "== agent run"
-fake-agent -c '( tail -f -n0 /srv/proj/a.txt & sleep 0.5; kill $! ); cat /mnt/late/f.txt; ls /srv/proj >/dev/null; cat /srv/proj/a.txt; cat /root/secret/key; echo "exit=$?"; echo new > /srv/proj/b.txt; cat /srv/clients/acme/terms.md; echo after-pause' &
+fake-agent -c '( tail -f -n0 /srv/proj/a.txt & sleep 0.5; kill $! ); cat /mnt/late/f.txt; ls /srv/proj >/dev/null; cat /srv/proj/a.txt; cat /root/secret/key; echo "exit=$?"; echo new > /srv/proj/b.txt; cat /srv/clients/acme/terms.md; echo after-pause' > /tmp/agent.log 2>&1 &
 AGENT=$!
 sleep 2
-echo "== outside agent (must not be blocked)"; cat /root/secret/key
+echo "== outside agent (must not be blocked)"
+OUTSIDE=$(cat /root/secret/key 2>&1)
+check "a program outside any session can read the blocked file" '[ "$OUTSIDE" = "top secret" ]'
 # Exchange the single-use login link for the session cookie.
 LINK=$(grep -o 'http://127.0.0.1:7878/auth?token=[0-9a-f]*' /tmp/watch.log | head -1)
 SECRET=$(curl -s -i "$LINK" | sed -n 's/.*sentinel_token=\([0-9a-f]*\).*/\1/p')
 H="Cookie: sentinel_token=$SECRET"
-echo "== sessions"; curl -s -H "$H" http://127.0.0.1:7878/api/sessions | python3 -c "import json,sys; [print(s['agent'], s['paths'], s['totals'], 'alerts', s['alerts'], 'paused', bool(s['paused'])) for s in json.load(sys.stdin)]"
-SID=$(curl -s -H "$H" http://127.0.0.1:7878/api/sessions | python3 -c "import json,sys; print(json.load(sys.stdin)[0]['id'])")
-curl -s -H "$H" http://127.0.0.1:7878/api/sessions/$SID | python3 -c "
-import json,sys; d=json.load(sys.stdin)
-for p in d['paths']: print('  ', p['path'], p['counts'], p['protected'] or '')
-print('procs', [(p['pid'], p['command']) for p in d['processes']])"
+check "the login link gave a session cookie" '[ -n "$SECRET" ]'
+api() { curl -s -H "$H" "http://127.0.0.1:7878$1"; }
+SID=$(api /api/sessions | python3 -c "import json,sys; print(json.load(sys.stdin)[0]['id'])")
+check "the newest session is found" '[ -n "$SID" ]'
+PAUSED=$(api /api/sessions/$SID | python3 -c "import json,sys; print(bool(json.load(sys.stdin)['summary']['paused']))")
 echo "== agent state:"; grep State /proc/$AGENT/status 2>/dev/null; for c in $(pgrep -P $AGENT); do grep State /proc/$c/status; done
+check "the agent is paused at the client folder" '[ "$PAUSED" = True ]'
 echo "== resuming until the agent finishes"
+RESUMED=0
 for _ in $(seq 1 30); do
   kill -0 $AGENT 2>/dev/null || break
-  curl -s -o /dev/null -w "resume: %{http_code}\n" -X POST -H "$H" http://127.0.0.1:7878/api/sessions/$SID/resume
+  CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "$H" http://127.0.0.1:7878/api/sessions/$SID/resume)
+  echo "resume: $CODE"
+  [ "$CODE" = 204 ] && RESUMED=$((RESUMED + 1))
   sleep 1
 done
+cat /tmp/agent.log
+check "a resume was accepted" '[ "$RESUMED" -ge 1 ]'
+check "the agent finished once resumed" '! kill -0 $AGENT 2>/dev/null'
+check "the agent got past the pause" 'grep -q after-pause /tmp/agent.log'
+check "the block rule refused the agent the secret" 'grep -q "exit=1" /tmp/agent.log && ! grep -q "top secret" /tmp/agent.log'
 echo "== checks"
-curl -s -H "$H" http://127.0.0.1:7878/api/sessions | python3 -c "
+python3 - "${H#Cookie: }" <<'PY'
 import json, sys, urllib.request
-sessions = json.load(sys.stdin)
-def detail(s):
-    req = urllib.request.Request('http://127.0.0.1:7878/api/sessions/' + s['id'], headers={'Cookie': sys.argv[1]})
+
+cookie = sys.argv[1]
+fails = 0
+
+
+def get(path):
+    req = urllib.request.Request("http://127.0.0.1:7878" + path, headers={"Cookie": "sentinel_token=" + cookie})
     return json.load(urllib.request.urlopen(req))
-for s in sessions:
-    d = detail(s)
-    if s['agent'] == 'Fake agent':
-        procs = d['processes']
-        print('process in a subshell attributed:', any(p['command'][:1] == ['tail'] for p in procs), [p['command'] for p in procs])
-        print('late mount seen:', any(p['path'] == '/mnt/late/f.txt' for p in d['paths']))
-        print('processes without a command line (very short-lived ones, notify-only):', sum(1 for p in procs if not p['command']))
-    if s['agent'] == 'Threaded agent':
-        print('threaded agent: processes', len(d['processes']), 'ended', s['ended_at'] is not None)
-" "${H#Cookie: }"
+
+
+def check(name, ok):
+    global fails
+    print(("PASS: " if ok else "FAIL: ") + name)
+    fails += 0 if ok else 1
+
+
+check("the sensor is running", get("/api/status")["watching"] is True)
+sessions = {s["agent"]: s for s in get("/api/sessions")}
+check("the fake agent has a session", "Fake agent" in sessions)
+check("the already-running threaded agent has a session", "Threaded agent" in sessions)
+if "Fake agent" in sessions:
+    d = get("/api/sessions/" + sessions["Fake agent"]["id"])
+    paths = {p["path"]: p for p in d["paths"]}
+    procs = d["processes"]
+    check("a process in a subshell is attributed", any(p["command"][:1] == ["tail"] for p in procs))
+    check("a file on a late mount is seen", "/mnt/late/f.txt" in paths)
+    check("a plain read is recorded", paths.get("/srv/proj/a.txt", {}).get("counts", {}).get("read", 0) >= 1)
+    check("a created file is recorded", paths.get("/srv/proj/b.txt", {}).get("counts", {}).get("create", 0) >= 1)
+    check("the block rule is named and the access marked refused",
+          paths.get("/root/secret/key", {}).get("protected") == "Secrets" and paths["/root/secret/key"].get("refused") is True)
+    check("the pause rule is named", paths.get("/srv/clients/acme/terms.md", {}).get("protected") == "Clients")
+if "Threaded agent" in sessions:
+    check("the threaded agent ended on its own", sessions["Threaded agent"]["ended_at"] is not None)
+sys.exit(1 if fails else 0)
+PY
+[ $? -eq 0 ] || FAILS=$((FAILS + 1))
 kill %1; sleep 1; tail -3 /tmp/watch.log
+echo "== $FAILS failed"
+exit "$FAILS"

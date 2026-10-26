@@ -50,3 +50,33 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  # The Linux sensor needs root and a kernel with fanotify, so it runs in a
+  # privileged container, the way scripts/linux-smoke.sh describes.
+  linux-sensor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker run --rm --privileged -v "$PWD":/src:ro -v sentinel-cache:/cache \
+            -e CARGO_HOME=/cache/cargo rust:1 bash -c \
+            "apt-get -qq update && apt-get -qq install -y python3 curl procps && /src/scripts/linux-smoke.sh"
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+      - run: cargo llvm-cov report --summary-only | tee coverage.txt
+      - run: cat coverage.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            lcov.info
+            coverage.txt
