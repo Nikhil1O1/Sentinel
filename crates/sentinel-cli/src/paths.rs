@@ -1,7 +1,7 @@
 //! Where config and data live. Sentinel usually runs under `sudo`, so `~`
 //! means the invoking user's home (`SUDO_USER`), not root's.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Home directory of the user who invoked Sentinel.
 pub fn user_home() -> String {
@@ -9,9 +9,16 @@ pub fn user_home() -> String {
     if let Some(home) = std::env::var("SUDO_USER").ok().and_then(|u| home_of(&u)) {
         return home;
     }
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| "/".to_string())
+    // Windows programs (and the agents' `~`) use USERPROFILE; HOME is often
+    // set by Unix-flavoured tools and may point elsewhere.
+    let vars = if cfg!(windows) {
+        ["USERPROFILE", "HOME"]
+    } else {
+        ["HOME", "USERPROFILE"]
+    };
+    vars.iter()
+        .find_map(|v| std::env::var(v).ok().filter(|h| !h.is_empty()))
+        .unwrap_or_else(|| "/".to_string())
 }
 
 #[cfg(unix)]
@@ -43,19 +50,100 @@ pub fn default_data_dir(home: &str) -> PathBuf {
         if cfg!(target_os = "linux") {
             return PathBuf::from("/var/lib/sentinel");
         }
-    }
-    if cfg!(windows) {
-        if let Ok(dir) = std::env::var("ProgramData") {
-            return PathBuf::from(dir).join("Sentinel");
+        if cfg!(windows) {
+            if let Ok(dir) = std::env::var("ProgramData") {
+                return PathBuf::from(dir).join("Sentinel");
+            }
         }
     }
     PathBuf::from(home).join(".sentinel")
 }
 
+/// Root on Unix; an elevated (Administrator) process on Windows.
 pub fn is_root() -> bool {
     #[cfg(unix)]
     // SAFETY: geteuid has no preconditions.
     return unsafe { libc::geteuid() } == 0;
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    return windows::is_elevated();
+    #[cfg(not(any(unix, windows)))]
     return false;
+}
+
+/// What [`is_root`] is called on this OS, for messages.
+pub const ROOT: &str = if cfg!(windows) {
+    "Administrator"
+} else {
+    "root"
+};
+
+/// Create `dir` readable only by root. Unix already gets this from the
+/// journal's file mode; on Windows a new folder under ProgramData would
+/// inherit read access for every user, so its ACL is replaced with one for
+/// Administrators and SYSTEM only.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(windows)]
+    if is_root() {
+        windows::restrict_to_admins(dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::path::Path;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    pub fn is_elevated() -> bool {
+        // SAFETY: the token handle is closed before returning and the output
+        // buffer is a TOKEN_ELEVATION of the size passed.
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut len,
+            );
+            CloseHandle(token);
+            ok != 0 && elevation.TokenIsElevated != 0
+        }
+    }
+
+    /// Replace inherited permissions with full control for SYSTEM and
+    /// Administrators (by SID, so it works on localized Windows).
+    pub fn restrict_to_admins(dir: &Path) -> std::io::Result<()> {
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let out = std::process::Command::new(Path::new(&system).join(r"System32\icacls.exe"))
+            .arg(dir)
+            .args([
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                "/T",
+                "/Q",
+            ])
+            .output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "icacls failed: {}",
+                String::from_utf8_lossy(&out.stdout).trim()
+            )))
+        }
+    }
 }

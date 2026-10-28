@@ -217,10 +217,25 @@ fn candidates(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<String> {
         out.push(resolve(&joined, cwd, home));
     }
     if let Some(command) = input.get("command").and_then(Value::as_str) {
+        let command = expand_vars(command, home);
+        // A backslash escapes in sh but is a path separator in PowerShell
+        // and cmd, and the hook can't always tell which shell runs the
+        // command, so read it both ways.
+        for backslash_escapes in [true, false] {
+            out.extend(command_paths(&command, backslash_escapes, cwd, home));
+        }
+    }
+    out
+}
+
+/// Paths a shell command names.
+fn command_paths(command: &str, backslash_escapes: bool, cwd: &str, home: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    {
         // Follow `cd` so later relative paths resolve where the shell would.
         let mut dir = cwd.to_string();
         let mut after_cd = false;
-        for word in shell_words(&expand_vars(command, home)) {
+        for word in shell_words(command, backslash_escapes) {
             if word == SEPARATOR {
                 // A bare `cd` goes home.
                 if std::mem::take(&mut after_cd) {
@@ -228,13 +243,17 @@ fn candidates(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<String> {
                     out.push(dir.clone());
                 }
             } else if after_cd {
-                // `cd -P dir`, `cd -- dir`: options come before the target.
-                if !word.starts_with('-') {
+                // `cd -P dir`, `cd -- dir`, cmd's `cd /d dir`: options come
+                // before the target.
+                if !word.starts_with('-') && !word.eq_ignore_ascii_case("/d") {
                     dir = resolve(&word, &dir, home);
                     out.push(dir.clone());
                     after_cd = false;
                 }
-            } else if word == "cd" || word == "pushd" {
+            } else if ["cd", "pushd", "chdir", "set-location", "sl"]
+                .iter()
+                .any(|c| word.eq_ignore_ascii_case(c))
+            {
                 after_cd = true;
             } else if !word.starts_with('-') {
                 out.push(resolve(&word, &dir, home));
@@ -248,31 +267,78 @@ fn candidates(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<String> {
 }
 
 fn is_absolute(path: &str) -> bool {
-    path.starts_with('/') || path.as_bytes().get(1) == Some(&b':')
+    path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':')
 }
 
-/// Expand `$HOME` and `${HOME}`, the variables most likely to hide a path.
+/// Expand the variables most likely to hide the home directory, in sh
+/// (`$HOME`, `${HOME}`), PowerShell (`$env:USERPROFILE`) and cmd
+/// (`%USERPROFILE%`) spelling.
 fn expand_vars(s: &str, home: &str) -> String {
-    s.replace("${HOME}", home).replace("$HOME", home)
+    let mut s = s.to_string();
+    for name in ["HOME", "USERPROFILE"] {
+        for var in [
+            format!("${{env:{name}}}"),
+            format!("$env:{name}"),
+            format!("${{{name}}}"),
+            format!("%{name}%"),
+            format!("${name}"),
+        ] {
+            s = replace_var(&s, &var, home);
+        }
+    }
+    s
+}
+
+/// Replace `var` (matched case-insensitively, as PowerShell and cmd do)
+/// where it isn't the start of a longer name such as `$HOMEPATH`.
+fn replace_var(s: &str, var: &str, value: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let var = var.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut rest = 0;
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(&var).map(|i| i + from) {
+        let end = i + var.len();
+        let longer = !var.ends_with(['}', '%'])
+            && lower[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !longer {
+            out.push_str(&s[rest..i]);
+            out.push_str(value);
+            rest = end;
+        }
+        from = end;
+    }
+    out.push_str(&s[rest..]);
+    out
 }
 
 /// Marks a command boundary in [`shell_words`]' output; can't occur as a word.
 const SEPARATOR: &str = "\0";
 
 /// Split a shell command into words, removing quotes. Not a full shell
-/// parser: it only needs to surface the paths a command mentions.
-fn shell_words(command: &str) -> Vec<String> {
+/// parser: it only needs to surface the paths a command mentions. With
+/// `backslash_escapes` a backslash quotes the next character as in sh;
+/// without, it is an ordinary character as in PowerShell and cmd.
+fn shell_words(command: &str, backslash_escapes: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
-    let mut chars = command.chars();
+    let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
-            (Some('"'), '\\') => word.extend(chars.next()),
+            // Inside double quotes sh only lets a backslash escape these.
+            (Some('"'), '\\')
+                if backslash_escapes && chars.peek().is_some_and(|n| "$`\"\\\n".contains(*n)) =>
+            {
+                word.extend(chars.next())
+            }
             (Some(_), c) => word.push(c),
             (None, '\'' | '"') => quote = Some(c),
-            (None, '\\') => word.extend(chars.next()),
+            (None, '\\') if backslash_escapes => word.extend(chars.next()),
             (None, c) if c.is_whitespace() || ";|&<>()`=".contains(c) => {
                 if !word.is_empty() {
                     words.push(std::mem::take(&mut word));
@@ -293,10 +359,17 @@ fn shell_words(command: &str) -> Vec<String> {
 
 /// Absolute, `~`-expanded, lexically normalized path.
 fn resolve(path: &str, cwd: &str, home: &str) -> String {
+    let drive = if cfg!(windows) {
+        msys_drive(path)
+    } else {
+        None
+    };
     let p = if path == "~" {
         PathBuf::from(home)
-    } else if let Some(rest) = path.strip_prefix("~/") {
+    } else if let Some(rest) = path.strip_prefix("~/").or(path.strip_prefix("~\\")) {
         Path::new(home).join(rest)
+    } else if let Some(drive) = drive {
+        PathBuf::from(drive)
     } else {
         Path::new(cwd).join(path)
     };
@@ -311,6 +384,21 @@ fn resolve(path: &str, cwd: &str, home: &str) -> String {
         }
     }
     out.to_string_lossy().into_owned()
+}
+
+/// Git Bash's `/c/Users/me` spelling of `C:/Users/me`.
+fn msys_drive(path: &str) -> Option<String> {
+    let rest = path.strip_prefix('/')?;
+    let mut chars = rest.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    let tail = chars.as_str();
+    (tail.is_empty() || tail.starts_with('/')).then(|| {
+        format!(
+            "{}:/{}",
+            letter.to_ascii_uppercase(),
+            tail.trim_start_matches('/')
+        )
+    })
 }
 
 /// How to install the hook for each agent.
@@ -547,6 +635,78 @@ mod tests {
         );
         let v = render(Agent::Cursor, fine.event.as_deref(), decide(&c, &fine)).unwrap();
         assert_eq!(v["permission"], "allow");
+    }
+
+    #[test]
+    fn windows_shell_spellings_of_home() {
+        assert_eq!(
+            expand_vars(
+                r"type %UserProfile%\x $env:USERPROFILE ${env:home} $HOMEPATH",
+                "H"
+            ),
+            r"type H\x H H $HOMEPATH"
+        );
+        assert_eq!(
+            shell_words(r#"type "C:\Users\me\.ssh\id_rsa" C:\a"#, false),
+            [r"type", r"C:\Users\me\.ssh\id_rsa", r"C:\a"]
+        );
+        // sh keeps a backslash in double quotes unless it escapes `"$\``.
+        assert_eq!(
+            shell_words(r#"cat "C:\x \"y\"" a\ b"#, true),
+            ["cat", r#"C:\x "y""#, "a b"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_in_tool_calls() {
+        let file = ConfigFile {
+            protect: vec![ProtectRule {
+                name: "Keys".into(),
+                paths: vec!["~/.ssh/**".into()],
+                except: vec![],
+                action: RuleAction::Block,
+            }],
+            ..Default::default()
+        };
+        let c = Config::compile(file, r"C:\Users\me").unwrap();
+        let call = |tool: &str, input: Value| {
+            decide(
+                &c,
+                &Call::from(HookInput {
+                    cwd: Some(r"C:\Users\me\code\app".into()),
+                    tool_name: tool.into(),
+                    tool_input: input,
+                    ..Default::default()
+                }),
+            )
+        };
+        for path in [
+            r"C:\Users\me\.ssh\id_rsa",
+            r"..\..\.ssh\id_rsa",
+            "c:/users/ME/.SSH/id_rsa",
+        ] {
+            let d = call("Read", json!({ "file_path": path }));
+            assert!(matches!(d, Verdict::Deny(_)), "{path}");
+        }
+        for (tool, command) in [
+            ("Bash", r#"cat "C:\Users\me\.ssh\id_rsa""#),
+            ("Bash", "cat /c/Users/me/.ssh/id_rsa"),
+            ("Bash", "cat $USERPROFILE/.ssh/id_rsa"),
+            ("PowerShell", r"Get-Content C:\Users\me\.ssh\id_rsa"),
+            ("PowerShell", r"Get-Content $env:USERPROFILE\.ssh\id_rsa"),
+            ("PowerShell", r"Get-Content ~\.ssh\id_rsa"),
+            ("PowerShell", r"Set-Location ..\..\.ssh; Get-Content id_rsa"),
+            ("PowerShell", r"cmd /c type %USERPROFILE%\.ssh\id_rsa"),
+            ("PowerShell", r"cd /d C:\Users\me\.ssh && type id_rsa"),
+        ] {
+            let d = call(tool, json!({ "command": command }));
+            assert!(matches!(d, Verdict::Deny(_)), "{command}");
+        }
+        for command in [r"Get-ChildItem src\lib", "ls /c/Users/me/code"] {
+            let d = call("PowerShell", json!({ "command": command }));
+            assert_eq!(d, Verdict::Allow, "{command}");
+        }
     }
 
     #[test]

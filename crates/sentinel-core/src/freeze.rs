@@ -188,3 +188,23 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn suspend_resume_kill_a_child() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        assert_eq!(signal_all(&[pid], Signal::Stop).unwrap(), 1);
+        assert_eq!(signal_all(&[pid], Signal::Continue).unwrap(), 1);
+        assert_eq!(signal_all(&[pid], Signal::Kill).unwrap(), 1);
+        child.wait().unwrap();
+        assert!(signal_all(&[pid], Signal::Stop).is_err(), "gone");
+    }
+}

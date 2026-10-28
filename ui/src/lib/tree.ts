@@ -33,9 +33,10 @@ export function buildTree(entries: PathEntry[]): TreeNode {
   for (const entry of entries) {
     const parts = entry.path.split("/").filter(Boolean);
     let node = root;
-    let path = "";
+    // Windows paths start with a drive ("C:/…"), not "/".
+    let path = entry.path.startsWith("/") ? "" : null;
     for (const part of parts) {
-      path += "/" + part;
+      path = path === null ? part : path + "/" + part;
       let kids = index.get(node);
       if (!kids) index.set(node, (kids = new Map()));
       let child = kids.get(part);
@@ -93,7 +94,8 @@ function compress(node: TreeNode): TreeNode {
   }
   if (node.name === "" && node.children.length === 1 && node.children[0].children.length > 0) {
     const only = node.children[0];
-    return { ...only, name: "/" + only.name };
+    // The chain from the root is the full path ("/Users/me", "C:/Users/me").
+    return { ...only, name: only.path };
   }
   return node;
 }

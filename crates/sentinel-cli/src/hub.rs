@@ -234,7 +234,13 @@ impl Hub {
     }
 
     fn stop(&self, session: SessionId, pids: &[i32]) -> Result<(), String> {
-        let result = freeze::signal_all(pids, Signal::Stop)
+        // Windows counts suspends, so a pid stopped twice would stay frozen
+        // after one resume; stop each pid once.
+        let new: Vec<i32> = {
+            let all = FROZEN.lock().unwrap_or_else(|e| e.into_inner());
+            pids.iter().filter(|p| !all.contains(p)).copied().collect()
+        };
+        let result = freeze::signal_all(&new, Signal::Stop)
             .map(|_| ())
             .map_err(|e| e.to_string());
         if result.is_ok() {
@@ -415,7 +421,7 @@ fn write_loop(mut journal: Journal, frozen_file: PathBuf, rx: mpsc::Receiver<Wri
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use sentinel_core::config::{ConfigFile, ProtectRule};
@@ -450,16 +456,24 @@ mod tests {
         }
     }
 
+    /// A process that idles for a while.
+    fn sleeper() -> std::process::Child {
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        cmd.stdout(std::process::Stdio::null()).spawn().unwrap()
+    }
+
     #[test]
     fn freezes_on_pause_hit_and_late_children_then_resumes() {
-        let mut agent = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut agent = sleeper();
+        let mut child = sleeper();
         let (a, c) = (agent.id() as i32, child.id() as i32);
         let h = hub(true);
         h.handle(&exec(a, 1, "/usr/local/bin/claude"));
@@ -483,6 +497,12 @@ mod tests {
             child: c,
         });
         assert!(h.frozen.lock().unwrap()[&id].contains(&c));
+        // Reported again: already frozen, so it isn't stopped a second time.
+        h.handle(&SensorEvent::Fork {
+            ts: 4,
+            parent: a,
+            child: c,
+        });
         assert!(h.release(&id, false).unwrap());
         assert!(h.engine().session(&id).unwrap().paused.is_none());
         assert!(!h.release(&id, false).unwrap(), "not paused any more");

@@ -5,7 +5,12 @@ export function basename(path: string): string {
 
 /** Replace the home directory with `~`. */
 export function tildify(path: string, home: string | null): string {
-  if (home && (path === home || path.startsWith(home + "/"))) return "~" + path.slice(home.length);
+  if (!home) return path;
+  // Windows paths ("C:/Users/me") are case-insensitive.
+  const fold = /^[A-Za-z]:/.test(home) ? (s: string) => s.toLowerCase() : (s: string) => s;
+  const p = fold(path);
+  const h = fold(home);
+  if (p === h || p.startsWith(h + "/")) return "~" + path.slice(home.length);
   return path;
 }
 

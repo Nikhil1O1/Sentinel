@@ -17,11 +17,18 @@ cargo build --release
 
 The UI is embedded in the `sentinel` binary.
 
+On Windows, the default `x86_64-pc-windows-msvc` Rust toolchain needs the
+Visual Studio Build Tools ("Desktop development with C++"). The
+`x86_64-pc-windows-gnu` toolchain works too, but its bundled `dlltool` needs
+an assembler (`as`) on `PATH`, e.g. from WinLibs
+(`winget install BrechtSanders.WinLibs.POSIX.UCRT`).
+
 ## Use
 
 ```sh
 sentinel demo                 # made-up sessions, no root needed
-sudo sentinel watch           # live (macOS: give your terminal Full Disk Access)
+sudo sentinel watch           # live (macOS: give your terminal Full Disk Access;
+                              # Windows: run from an Administrator terminal)
 sentinel serve                # browse recorded history without watching
 sentinel replay capture.jsonl # load a recorded `eslogger --format json` capture
 sentinel rules                # print the rules in force
@@ -31,7 +38,9 @@ Open the `http://127.0.0.1:7878/auth?token=…` link Sentinel prints.
 
 ## Rules
 
-`~/.config/sentinel/config.toml` extends the built-in rules:
+`~/.config/sentinel/config.toml` (on Windows
+`%USERPROFILE%\.config\sentinel\config.toml`) extends the built-in rules.
+Patterns always use `/`, also on Windows (`C:/work/**`):
 
 ```toml
 ignore = ["~/scratch/**"]   # top-level keys come before any [[table]]

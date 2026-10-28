@@ -31,16 +31,13 @@ pub fn snapshot() -> Vec<RunningProcess> {
         .map(|(pid, process)| RunningProcess {
             pid: pid.as_u32() as i32,
             ppid: process.parent().map_or(0, |p| p.as_u32() as i32),
-            executable: process
-                .exe()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            executable: process.exe().map(path_string).unwrap_or_default(),
             args: process
                 .cmd()
                 .iter()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect(),
-            cwd: process.cwd().map(|p| p.to_string_lossy().into_owned()),
+            cwd: process.cwd().map(path_string),
             started_at: process.start_time() as i64 * 1000,
         })
         .collect();
@@ -49,12 +46,26 @@ pub fn snapshot() -> Vec<RunningProcess> {
     processes
 }
 
+/// Windows paths are reported with forward slashes, as the live source does.
+fn path_string(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    if cfg!(windows) {
+        crate::winpath::slashes(&s)
+    } else {
+        s.into_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn snapshot_includes_this_process() {
         let me = std::process::id() as i32;
         let found = super::snapshot().into_iter().find(|p| p.pid == me);
-        assert!(found.is_some_and(|p| !p.executable.is_empty()));
+        let found = found.expect("this process");
+        assert!(!found.executable.is_empty());
+        if cfg!(windows) {
+            assert!(!found.executable.contains('\\'), "{}", found.executable);
+        }
     }
 }
