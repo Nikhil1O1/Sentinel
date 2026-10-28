@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
-use sentinel_model::{RuleAction, RuleHit};
+use sentinel_model::{AccessKind, RuleAction, RuleHit};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
@@ -38,6 +38,16 @@ pub struct ConfigFile {
     pub protect: Vec<ProtectRule>,
     #[serde(default)]
     pub ignore: Vec<String>,
+    /// What to do when an agent runs code it just downloaded (`curl | sh`,
+    /// download then run). Defaults to `pause`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetch_exec: Option<FetchExecRule>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FetchExecRule {
+    pub action: RuleAction,
 }
 
 /// A program that starts an AI session.
@@ -61,7 +71,7 @@ impl AgentRule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProtectRule {
     pub name: String,
@@ -71,6 +81,10 @@ pub struct ProtectRule {
     pub except: Vec<String>,
     #[serde(default)]
     pub action: RuleAction,
+    /// Only these kinds of access count (e.g. `["write", "create"]`); empty
+    /// means every kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<AccessKind>,
 }
 
 const INTERPRETERS: &[&str] = &["node", "bun", "deno", "python", "python3", "ruby", "perl"];
@@ -96,20 +110,86 @@ fn default_agents() -> Vec<AgentRule> {
     ]
 }
 
-fn protect(name: &str, paths: &[&str], except: &[&str]) -> ProtectRule {
+fn protect(name: &str, action: RuleAction, paths: &[&str], except: &[&str]) -> ProtectRule {
     ProtectRule {
         name: name.to_string(),
         paths: paths.iter().map(|s| s.to_string()).collect(),
         except: except.iter().map(|s| s.to_string()).collect(),
-        action: RuleAction::Alert,
+        action,
+        kinds: Vec::new(),
     }
 }
 
+/// A rule that only counts changes, not reads.
+fn protect_writes(name: &str, action: RuleAction, paths: &[&str]) -> ProtectRule {
+    ProtectRule {
+        kinds: vec![
+            AccessKind::Write,
+            AccessKind::Create,
+            AccessKind::Delete,
+            AccessKind::Rename,
+        ],
+        ..protect(name, action, paths, &[])
+    }
+}
+
+/// Secrets pause the session; `.env` files only alert, since agents read
+/// them all the time (sending one over the network is caught by the hooks).
 fn default_protect() -> Vec<ProtectRule> {
+    use RuleAction::{Alert, Block, Pause};
     vec![
-        protect("SSH keys", &["~/.ssh/**"], &["~/.ssh/known_hosts"]),
+        // An agent that can rewrite its own hook or Sentinel's config can
+        // switch the protection off.
+        protect_writes(
+            "Agent and Sentinel settings",
+            Block,
+            &[
+                "~/.config/sentinel/**",
+                "~/.sentinel/**",
+                "~/.claude/settings*.json",
+                "**/.claude/settings*.json",
+                "~/.gemini/settings.json",
+                "**/.gemini/settings.json",
+                "~/.cursor/hooks.json",
+                "**/.cursor/hooks.json",
+                "~/.codex/**",
+                "**/.codex/**",
+            ],
+        ),
+        protect_writes(
+            "Persistence",
+            Pause,
+            &[
+                "~/.bashrc",
+                "~/.bash_profile",
+                "~/.bash_login",
+                "~/.profile",
+                "~/.zshrc",
+                "~/.zshenv",
+                "~/.zprofile",
+                "~/.config/fish/**",
+                "~/.ssh/config",
+                "~/.ssh/authorized_keys",
+                "~/Documents/PowerShell/**",
+                "~/Documents/WindowsPowerShell/**",
+                "~/Library/LaunchAgents/**",
+                "/Library/LaunchAgents/**",
+                "/Library/LaunchDaemons/**",
+                "~/.config/systemd/user/**",
+                "~/.config/autostart/**",
+                "~/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/**",
+                "**/.git/hooks/**",
+            ],
+        ),
+        protect(
+            "SSH keys",
+            Pause,
+            &["~/.ssh/**"],
+            &["~/.ssh/known_hosts*", "~/.ssh/config", "~/.ssh/*.pub"],
+        ),
         protect(
             "Cloud credentials",
+            Pause,
             &[
                 "~/.aws/**",
                 "~/.config/gcloud/**",
@@ -121,11 +201,13 @@ fn default_protect() -> Vec<ProtectRule> {
         ),
         protect(
             "Environment files",
+            Alert,
             &["**/.env", "**/.env.*"],
             &["**/.env.example", "**/.env.sample", "**/.env.template"],
         ),
         protect(
             "Private keys",
+            Pause,
             &[
                 "**/*.pem",
                 "**/*.p12",
@@ -134,10 +216,18 @@ fn default_protect() -> Vec<ProtectRule> {
                 "**/id_ed25519",
                 "**/id_ecdsa",
             ],
-            &[],
+            // Certificate bundles that tools read on every run.
+            &[
+                "**/node_modules/**",
+                "**/site-packages/**",
+                "**/cacert.pem",
+                "**/ca-bundle*.pem",
+                "**/*.pub",
+            ],
         ),
         protect(
             "Registry and git tokens",
+            Pause,
             &[
                 "~/.npmrc",
                 "~/.pypirc",
@@ -149,6 +239,7 @@ fn default_protect() -> Vec<ProtectRule> {
         ),
         protect(
             "Keychains and password stores",
+            Pause,
             &[
                 "~/Library/Keychains/**",
                 "~/.local/share/keyrings/**",
@@ -159,6 +250,7 @@ fn default_protect() -> Vec<ProtectRule> {
         ),
         protect(
             "Windows credentials",
+            Pause,
             &[
                 "~/AppData/Roaming/Microsoft/Credentials/**",
                 "~/AppData/Local/Microsoft/Credentials/**",
@@ -169,6 +261,7 @@ fn default_protect() -> Vec<ProtectRule> {
         ),
         protect(
             "System credentials",
+            Pause,
             &[
                 "/etc/shadow",
                 "/etc/gshadow",
@@ -180,6 +273,7 @@ fn default_protect() -> Vec<ProtectRule> {
         ),
         protect(
             "Browser profiles",
+            Pause,
             &[
                 "~/Library/Application Support/Google/Chrome/**",
                 "~/Library/Application Support/BraveSoftware/**",
@@ -256,6 +350,7 @@ pub struct Config {
     agents: Vec<CompiledAgent>,
     protect: Vec<CompiledProtect>,
     ignore: GlobSet,
+    fetch_exec: RuleAction,
 }
 
 struct CompiledAgent {
@@ -267,6 +362,7 @@ struct CompiledAgent {
 struct CompiledProtect {
     name: String,
     action: RuleAction,
+    kinds: Vec<AccessKind>,
     paths: GlobSet,
     except: GlobSet,
 }
@@ -306,11 +402,21 @@ impl Config {
         agents.extend(file.agents.iter().cloned());
         protect.extend(file.protect.iter().cloned());
         ignore.extend(file.ignore.iter().cloned());
+        // Dropping the defaults means the user wants only their own rules.
+        let fetch_exec = file.fetch_exec.map_or(
+            if file.replace_defaults {
+                RuleAction::Alert
+            } else {
+                RuleAction::Pause
+            },
+            |f| f.action,
+        );
         let effective = ConfigFile {
             replace_defaults: file.replace_defaults,
             agents: agents.clone(),
             protect: protect.clone(),
             ignore: ignore.clone(),
+            fetch_exec: Some(FetchExecRule { action: fetch_exec }),
         };
 
         let agents = agents
@@ -332,6 +438,7 @@ impl Config {
                     paths: glob_set(&rule.name, &rule.paths, &home)?,
                     except: glob_set(&rule.name, &rule.except, &home)?,
                     action: rule.action,
+                    kinds: rule.kinds,
                     name: rule.name,
                 })
             })
@@ -344,7 +451,13 @@ impl Config {
             agents,
             protect,
             ignore,
+            fetch_exec,
         })
+    }
+
+    /// What to do when an agent runs something it just downloaded.
+    pub fn fetch_exec(&self) -> RuleAction {
+        self.fetch_exec
     }
 
     pub fn home(&self) -> &str {
@@ -373,12 +486,16 @@ impl Config {
         })
     }
 
-    /// The strictest protected rule covering `path` (block, then pause, then
-    /// alert); among equals, the first one listed.
-    pub fn protected(&self, path: &str) -> Option<RuleHit> {
+    /// The strictest protected rule covering `kind` of access to `path`
+    /// (block, then pause, then alert); among equals, the first one listed.
+    pub fn protected(&self, path: &str, kind: AccessKind) -> Option<RuleHit> {
         self.protect
             .iter()
-            .filter(|rule| rule.paths.is_match(path) && !rule.except.is_match(path))
+            .filter(|rule| {
+                (rule.kinds.is_empty() || rule.kinds.contains(&kind))
+                    && rule.paths.is_match(path)
+                    && !rule.except.is_match(path)
+            })
             .fold(None::<&CompiledProtect>, |best, rule| match best {
                 Some(b) if strictness(b.action) >= strictness(rule.action) => Some(b),
                 _ => Some(rule),
@@ -536,15 +653,22 @@ mod tests {
             "Claude Code"
         );
         assert_eq!(
-            c.protected("C:/Users/me/.ssh/id_ed25519").unwrap().rule,
+            c.protected("C:/Users/me/.ssh/id_ed25519", AccessKind::Read)
+                .unwrap()
+                .rule,
             "SSH keys"
         );
         assert!(c
-            .protected("C:/Users/me/AppData/Roaming/Microsoft/Credentials/ABC")
+            .protected(
+                "C:/Users/me/AppData/Roaming/Microsoft/Credentials/ABC",
+                AccessKind::Read
+            )
             .is_some());
         assert!(c.ignored("C:/Windows/System32/kernel32.dll"));
         if CASE_INSENSITIVE {
-            assert!(c.protected("C:/USERS/ME/.SSH/ID_RSA").is_some());
+            assert!(c
+                .protected("C:/USERS/ME/.SSH/ID_RSA", AccessKind::Read)
+                .is_some());
         }
     }
 
@@ -562,7 +686,7 @@ mod tests {
     #[test]
     fn protected_paths() {
         let c = config();
-        let rule = |p: &str| c.protected(p).map(|h| h.rule);
+        let rule = |p: &str| c.protected(p, AccessKind::Read).map(|h| h.rule);
         assert_eq!(
             rule("/Users/me/.ssh/id_ed25519").as_deref(),
             Some("SSH keys")
@@ -623,14 +747,18 @@ mod tests {
             c.match_agent("/usr/local/bin/my-agent", &[]).unwrap().name,
             "My agent"
         );
-        let hit = c.protected("/Users/me/clients/acme/contract.pdf").unwrap();
+        let hit = c
+            .protected("/Users/me/clients/acme/contract.pdf", AccessKind::Read)
+            .unwrap();
         assert_eq!(
             (hit.rule.as_str(), hit.action),
             ("Client work", RuleAction::Pause)
         );
         assert!(c.ignored("/private/tmp/scratch/x"));
         // Defaults are still there.
-        assert!(c.protected("/Users/me/.ssh/id_rsa").is_some());
+        assert!(c
+            .protected("/Users/me/.ssh/id_rsa", AccessKind::Read)
+            .is_some());
     }
 
     #[test]
@@ -645,13 +773,109 @@ mod tests {
         )
         .unwrap();
         let c = Config::compile(file, HOME).unwrap();
-        let hit = c.protected("/Users/me/.ssh/id_ed25519").unwrap();
+        let hit = c
+            .protected("/Users/me/.ssh/id_ed25519", AccessKind::Read)
+            .unwrap();
         assert_eq!((hit.rule.as_str(), hit.action), ("Keys", RuleAction::Block));
         // Equal strictness: the first listed (the default) is reported.
         assert_eq!(
-            c.protected("/Users/me/.aws/config").unwrap().rule,
+            c.protected("/Users/me/.aws/config", AccessKind::Read)
+                .unwrap()
+                .rule,
             "Cloud credentials"
         );
+    }
+
+    #[test]
+    fn secrets_pause_but_env_files_only_alert() {
+        let c = config();
+        let action = |p: &str, k| c.protected(p, k).map(|h| h.action);
+        let read = AccessKind::Read;
+        assert_eq!(
+            action("/Users/me/.ssh/id_ed25519", read),
+            Some(RuleAction::Pause)
+        );
+        assert_eq!(
+            action("/Users/me/.aws/credentials", read),
+            Some(RuleAction::Pause)
+        );
+        assert_eq!(action("/Users/me/app/.env", read), Some(RuleAction::Alert));
+        // Public keys, known_hosts and certificate bundles are noise.
+        assert_eq!(action("/Users/me/.ssh/id_ed25519.pub", read), None);
+        assert_eq!(action("/Users/me/.ssh/known_hosts", read), None);
+        assert_eq!(action("/Users/me/app/node_modules/x/cert.pem", read), None);
+        assert_eq!(
+            action("/Users/me/app/deploy/server.pem", read),
+            Some(RuleAction::Pause)
+        );
+    }
+
+    #[test]
+    fn settings_and_startup_files_guard_writes_only() {
+        let c = config();
+        let hit = |p: &str, k| c.protected(p, k).map(|h| (h.rule, h.action));
+        for path in [
+            "/Users/me/.claude/settings.json",
+            "/Users/me/code/app/.claude/settings.local.json",
+            "/Users/me/.config/sentinel/config.toml",
+            "/Users/me/.codex/config.toml",
+            "/Users/me/.cursor/hooks.json",
+        ] {
+            assert_eq!(hit(path, AccessKind::Read), None, "{path}");
+            for kind in [AccessKind::Write, AccessKind::Create, AccessKind::Delete] {
+                let (rule, action) = hit(path, kind).unwrap();
+                assert_eq!(
+                    (rule.as_str(), action),
+                    ("Agent and Sentinel settings", RuleAction::Block),
+                    "{path}"
+                );
+            }
+        }
+        for path in ["/Users/me/.zshrc", "/Users/me/app/.git/hooks/pre-commit"] {
+            assert_eq!(hit(path, AccessKind::Read), None, "{path}");
+            assert_eq!(
+                hit(path, AccessKind::Write).unwrap().0,
+                "Persistence",
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn authorized_keys_is_persistence_when_written() {
+        let rule = |k| {
+            config()
+                .protected("/Users/me/.ssh/authorized_keys", k)
+                .map(|h| h.rule)
+        };
+        assert_eq!(rule(AccessKind::Write).as_deref(), Some("Persistence"));
+        assert_eq!(rule(AccessKind::Read).as_deref(), Some("SSH keys"));
+    }
+
+    #[test]
+    fn fetch_exec_defaults_and_overrides() {
+        assert_eq!(config().fetch_exec(), RuleAction::Pause);
+        let file: ConfigFile = toml::from_str(
+            "[fetch_exec]
+action = \"block\"",
+        )
+        .unwrap();
+        assert_eq!(
+            Config::compile(file, HOME).unwrap().fetch_exec(),
+            RuleAction::Block
+        );
+        let none = ConfigFile {
+            replace_defaults: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            Config::compile(none, HOME).unwrap().fetch_exec(),
+            RuleAction::Alert
+        );
+        // The effective config round-trips through TOML, as `sentinel rules` prints it.
+        let text = toml::to_string_pretty(&config().effective).unwrap();
+        let again: ConfigFile = toml::from_str(&text).unwrap();
+        assert_eq!(again, config().effective);
     }
 
     #[test]
@@ -664,7 +888,9 @@ mod tests {
             HOME,
         )
         .unwrap();
-        assert!(c.protected("/Users/me/.ssh/id_rsa").is_none());
+        assert!(c
+            .protected("/Users/me/.ssh/id_rsa", AccessKind::Read)
+            .is_none());
         assert!(toml::from_str::<ConfigFile>("unknown_key = 1").is_err());
         let bad = ConfigFile {
             ignore: vec!["a[".into()],

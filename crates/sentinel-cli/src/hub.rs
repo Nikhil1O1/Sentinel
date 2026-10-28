@@ -278,7 +278,11 @@ impl Hub {
     /// in a watched session opens a path under a `block` rule.
     pub fn gate(&self, event: &SensorEvent) -> bool {
         let SensorEvent::File {
-            pid, ppid, path, ..
+            pid,
+            ppid,
+            path,
+            kind,
+            ..
         } = event
         else {
             return true;
@@ -293,7 +297,7 @@ impl Hub {
         }
         engine
             .config()
-            .protected(path)
+            .protected(path, *kind)
             .is_none_or(|hit| hit.action != RuleAction::Block)
     }
 
@@ -434,6 +438,7 @@ mod tests {
                 name: "Clients".into(),
                 paths: vec!["/clients/**".into()],
                 except: vec![],
+                kinds: vec![],
                 action: RuleAction::Pause,
             }],
             ..Default::default()
@@ -519,6 +524,7 @@ mod tests {
                 name: "Keys".into(),
                 paths: vec!["/keys/**".into()],
                 except: vec![],
+                kinds: vec![],
                 action: RuleAction::Block,
             }],
             ..Default::default()

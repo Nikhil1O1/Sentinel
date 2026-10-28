@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use sentinel_core::Config;
-use sentinel_model::{RuleAction, RuleHit};
+use sentinel_model::{AccessKind, RuleAction, RuleHit};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -151,7 +151,7 @@ fn render(agent: Agent, event: Option<&str>, verdict: Verdict) -> Option<Value> 
 fn decide(config: &Config, call: &Call) -> Verdict {
     let Some((hit, path)) = candidates(&call.tool, &call.input, &call.cwd, config.home())
         .into_iter()
-        .filter_map(|p| config.protected(&p).map(|hit| (hit, p)))
+        .filter_map(|p| config.protected(&p, AccessKind::Read).map(|hit| (hit, p)))
         .max_by_key(|(hit, _)| rank(hit))
     else {
         return Verdict::Allow;
@@ -459,12 +459,14 @@ mod tests {
                     name: "Client work".into(),
                     paths: vec!["~/clients/**".into()],
                     except: vec![],
+                    kinds: vec![],
                     action: RuleAction::Pause,
                 },
                 ProtectRule {
                     name: "Keys".into(),
                     paths: vec!["~/.ssh/**".into()],
                     except: vec![],
+                    kinds: vec![],
                     action: RuleAction::Block,
                 },
             ],
@@ -665,6 +667,7 @@ mod tests {
                 name: "Keys".into(),
                 paths: vec!["~/.ssh/**".into()],
                 except: vec![],
+                kinds: vec![],
                 action: RuleAction::Block,
             }],
             ..Default::default()

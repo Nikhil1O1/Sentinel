@@ -566,8 +566,8 @@ impl Engine {
         }
         let protected = self
             .config
-            .protected(path)
-            .or_else(|| to_path.and_then(|p| self.config.protected(p)));
+            .protected(path, kind)
+            .or_else(|| to_path.and_then(|p| self.config.protected(p, AccessKind::Create)));
         if protected.is_none()
             && self.config.ignored(path)
             && to_path.is_none_or(|p| self.config.ignored(p))
@@ -634,8 +634,8 @@ fn record(s: &mut Session, a: &Access, config: &Config) {
     // own rule.
     let (from_rule, to_rule) = match &a.to_path {
         Some(to) => (
-            config.protected(&a.path).map(|h| h.rule),
-            config.protected(to).map(|h| h.rule),
+            config.protected(&a.path, a.kind).map(|h| h.rule),
+            config.protected(to, AccessKind::Create).map(|h| h.rule),
         ),
         None => (a.protected.as_ref().map(|h| h.rule.clone()), None),
     };
@@ -771,6 +771,7 @@ mod tests {
                 name: "Client work".into(),
                 paths: vec!["~/clients/**".into()],
                 except: vec![],
+                kinds: vec![],
                 action: RuleAction::Pause,
             }],
             ..Default::default()
