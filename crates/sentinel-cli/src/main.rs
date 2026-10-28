@@ -103,6 +103,11 @@ enum HookCmd {
         #[command(flatten)]
         config: ConfigArgs,
     },
+    /// Codex CLI PreToolUse hook: reads the tool call on stdin.
+    Codex {
+        #[command(flatten)]
+        config: ConfigArgs,
+    },
     /// Gemini CLI BeforeTool hook: reads the tool call on stdin.
     GeminiCli {
         #[command(flatten)]
@@ -180,6 +185,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Hook { which } => {
             let (agent, config) = match which {
                 HookCmd::ClaudeCode { config } => (hook::Agent::ClaudeCode, config),
+                HookCmd::Codex { config } => (hook::Agent::Codex, config),
                 HookCmd::GeminiCli { config } => (hook::Agent::GeminiCli, config),
                 HookCmd::Cursor { config } => (hook::Agent::Cursor, config),
                 HookCmd::PrintConfig { agent } => {
