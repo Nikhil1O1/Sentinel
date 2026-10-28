@@ -9,7 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use sentinel_model::{
-    Access, AccessKind, Command, LiveEvent, ProcessInfo, RuleAction, SessionId, SessionInfo,
+    Access, AccessKind, Command, LiveEvent, ProcessInfo, RuleAction, RuleHit, SessionId,
+    SessionInfo,
 };
 use sentinel_sensor::{RunningProcess, SensorEvent};
 use serde::Serialize;
@@ -32,6 +33,137 @@ const PATH_PROCESSES_CAP: usize = 8;
 /// the same access. Tools that re-open the same file in a loop would
 /// otherwise flood the feed.
 const REPEAT_WINDOW_MS: i64 = 2_000;
+
+/// How long a downloaded file counts as "just downloaded".
+const DOWNLOAD_TTL_MS: i64 = 10 * 60 * 1_000;
+/// A program reading a pipe starts within this long of the one writing it.
+const PIPE_WINDOW_MS: i64 = 3_000;
+/// Downloaded files and downloader runs remembered per session.
+const DOWNLOADS_CAP: usize = 256;
+/// Name of the behavioural rule raised when a session runs a download.
+const DOWNLOAD_RULE: &str = "Runs a file it downloaded";
+
+/// Programs whose job is to fetch files.
+const DOWNLOADERS: &[&str] = &[
+    "curl",
+    "wget",
+    "aria2c",
+    "certutil",
+    "bitsadmin",
+    "lwp-download",
+];
+
+/// Shells and interpreters: programs that run a file or standard input.
+const RUNNERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "fish",
+    "ash",
+    "csh",
+    "tcsh",
+    "python",
+    "node",
+    "bun",
+    "deno",
+    "perl",
+    "ruby",
+    "php",
+    "powershell",
+    "pwsh",
+    "cmd",
+];
+
+/// What a session's downloaders have fetched, so that running it can be told
+/// apart from running anything else the agent wrote (which is its job).
+#[derive(Default)]
+struct Downloads {
+    /// Lowercased paths a downloader wrote, with when.
+    files: VecDeque<(String, i64)>,
+    /// Parent pid and start time of each downloader run.
+    fetchers: VecDeque<(i32, i64)>,
+}
+
+impl Downloads {
+    fn note_file(&mut self, path: &str, ts: i64) {
+        if self.files.len() == DOWNLOADS_CAP {
+            self.files.pop_front();
+        }
+        self.files.push_back((normalize(path), ts));
+    }
+
+    fn note_fetcher(&mut self, ppid: i32, ts: i64) {
+        if self.fetchers.len() == DOWNLOADS_CAP {
+            self.fetchers.pop_front();
+        }
+        self.fetchers.push_back((ppid, ts));
+    }
+
+    /// Does this exec run something just downloaded: the file itself, the
+    /// script an interpreter was given, or an interpreter reading standard
+    /// input right next to a downloader (`curl … | sh`)?
+    fn runs_download(&self, ts: i64, ppid: i32, executable: &str, args: &[String]) -> bool {
+        let mut named = vec![normalize(executable)];
+        let mut reads_stdin = false;
+        // Without argv (fanotify reports the exec before it has one) there is
+        // no telling a script from standard input.
+        if is_runner(&program_name(executable)) && !args.is_empty() {
+            match args.iter().skip(1).find(|a| !a.starts_with('-')) {
+                Some(script) => named.push(normalize(script)),
+                None => reads_stdin = true,
+            }
+        }
+        let fresh_file = self.files.iter().any(|(file, at)| {
+            ts - at <= DOWNLOAD_TTL_MS
+                && named.iter().any(|n| {
+                    file == n
+                        || (!n.starts_with('/')
+                            && !n.contains(':')
+                            && file.ends_with(&format!("/{}", n.trim_start_matches("./"))))
+                })
+        });
+        fresh_file
+            || (reads_stdin
+                && self.fetchers.iter().any(|(fetcher_ppid, at)| {
+                    *fetcher_ppid == ppid && (ts - at).abs() <= PIPE_WINDOW_MS
+                }))
+    }
+}
+
+fn normalize(path: &str) -> String {
+    path.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// `C:\Tools\Curl.EXE` → `curl`.
+fn program_name(path: &str) -> String {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    [".exe", ".cmd", ".bat", ".com"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .map_or(name.clone(), str::to_string)
+}
+
+/// `python3.12` counts as `python`.
+fn is_runner(name: &str) -> bool {
+    RUNNERS.iter().any(|r| {
+        name.strip_prefix(r)
+            .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '.'))
+    })
+}
+
+fn strictness(action: RuleAction) -> u8 {
+    match action {
+        RuleAction::Alert => 0,
+        RuleAction::Pause => 1,
+        RuleAction::Block => 2,
+    }
+}
 
 /// Per-path totals for one session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -151,6 +283,9 @@ pub struct Engine {
     order: Vec<SessionId>,
     /// Sentinel's own pid; its accesses are never recorded.
     own_pid: i32,
+    /// What each session's downloaders fetched. Live state only: it is not
+    /// journaled, since it only matters for the next ten minutes.
+    downloads: HashMap<SessionId, Downloads>,
 }
 
 impl Engine {
@@ -161,6 +296,7 @@ impl Engine {
             sessions: HashMap::new(),
             order: Vec::new(),
             own_pid: std::process::id() as i32,
+            downloads: HashMap::new(),
         }
     }
 
@@ -257,6 +393,15 @@ impl Engine {
                     out.events.push(LiveEvent::ProcessStarted(process_info(
                         session_id, *pid, *ppid, executable, args, *ts,
                     )));
+                    let downloads = self.downloads.entry(session_id).or_default();
+                    let runs_download = downloads.runs_download(*ts, *ppid, executable, args);
+                    if DOWNLOADERS.contains(&program_name(executable).as_str()) {
+                        downloads.note_fetcher(*ppid, *ts);
+                    }
+                    let behaviour = runs_download.then(|| RuleHit {
+                        rule: DOWNLOAD_RULE.to_string(),
+                        action: self.config.fetch_exec(),
+                    });
                     if let Some(access) = self.access(
                         session_id,
                         *ts,
@@ -266,6 +411,7 @@ impl Engine {
                         executable,
                         None,
                         false,
+                        behaviour,
                     ) {
                         out.freeze = self.freeze_request(&access);
                         out.events.push(LiveEvent::Access(access));
@@ -325,6 +471,26 @@ impl Engine {
                     self.apply(event);
                 }
                 let applied = out.events.len();
+                if matches!(
+                    kind,
+                    AccessKind::Create | AccessKind::Write | AccessKind::Rename
+                ) {
+                    let by_downloader = {
+                        let by = self
+                            .process(session_id, *pid)
+                            .map(|p| p.executable.as_str())
+                            .filter(|e| !e.is_empty())
+                            .unwrap_or(executable.as_str());
+                        DOWNLOADERS.contains(&program_name(by).as_str())
+                    };
+                    if by_downloader {
+                        let written = to_path.as_deref().unwrap_or(path);
+                        self.downloads
+                            .entry(session_id)
+                            .or_default()
+                            .note_file(written, *ts);
+                    }
+                }
                 if let Some(access) = self.access(
                     session_id,
                     *ts,
@@ -334,6 +500,7 @@ impl Engine {
                     path,
                     to_path.as_deref(),
                     *is_dir,
+                    None,
                 ) {
                     let access = Access {
                         refused: *refused,
@@ -489,6 +656,8 @@ impl Engine {
 
     /// Drop the oldest ended sessions beyond [`ENDED_SESSIONS_CAP`].
     fn evict_ended(&mut self) {
+        let sessions = &self.sessions;
+        self.downloads.retain(|id, _| sessions.contains_key(id));
         let ended = self
             .order
             .iter()
@@ -560,14 +729,24 @@ impl Engine {
         path: &str,
         to_path: Option<&str>,
         is_dir: bool,
+        behaviour: Option<RuleHit>,
     ) -> Option<Access> {
         if path.is_empty() {
             return None;
         }
-        let protected = self
+        let mut protected = self
             .config
             .protected(path, kind)
             .or_else(|| to_path.and_then(|p| self.config.protected(p, AccessKind::Create)));
+        // What the session is doing counts as much as which path it names.
+        if let Some(b) = behaviour {
+            if protected
+                .as_ref()
+                .is_none_or(|p| strictness(p.action) < strictness(b.action))
+            {
+                protected = Some(b);
+            }
+        }
         if protected.is_none()
             && self.config.ignored(path)
             && to_path.is_none_or(|p| self.config.ignored(p))
@@ -1123,5 +1302,135 @@ mod tests {
         };
         e.seed(&[child, agent]);
         assert_eq!(e.sessions().next().unwrap().live_pids(), vec![5, 900]);
+    }
+
+    /// A downloader child of the agent writing `path`.
+    fn download(e: &mut Engine, ts: i64, pid: i32, path: &str) {
+        e.handle(&exec(
+            ts,
+            pid,
+            100,
+            "/usr/bin/curl",
+            &["curl", "-o", path, "https://x.example/s.sh"],
+        ));
+        e.handle(&file(ts + 10, pid, AccessKind::Create, path));
+    }
+
+    #[test]
+    fn running_a_file_a_downloader_wrote_freezes_the_session() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        download(&mut e, 2_000, 101, "/tmp/s.sh");
+        let out = e.handle(&exec(3_000, 102, 100, "/bin/bash", &["bash", "/tmp/s.sh"]));
+        let freeze = out.freeze.expect("pause by default");
+        assert_eq!(freeze.access.kind, AccessKind::Exec);
+        let hit = freeze.access.protected.as_ref().unwrap();
+        assert_eq!(hit.rule, "Runs a file it downloaded");
+        assert_eq!(hit.action, RuleAction::Pause);
+        assert!(freeze.pids.contains(&102));
+        e.paused(freeze, Ok(()));
+        assert!(e.session(&id).unwrap().paused.is_some());
+    }
+
+    #[test]
+    fn running_the_download_directly_or_by_relative_name_counts() {
+        for (exe, args) in [
+            ("/tmp/s.sh", vec!["/tmp/s.sh"]),
+            ("/bin/sh", vec!["sh", "./s.sh"]),
+            ("/usr/bin/python3.12", vec!["python3.12", "/tmp/s.sh"]),
+        ] {
+            let mut e = engine();
+            start_claude(&mut e);
+            download(&mut e, 2_000, 101, "/tmp/s.sh");
+            let out = e.handle(&exec(3_000, 102, 100, exe, &args));
+            assert!(out.freeze.is_some(), "{exe} {args:?}");
+        }
+    }
+
+    #[test]
+    fn piping_a_download_into_a_shell_freezes_the_session() {
+        let mut e = engine();
+        start_claude(&mut e);
+        e.handle(&exec(
+            2_000,
+            101,
+            100,
+            "/usr/bin/curl",
+            &["curl", "-s", "https://x.example/i.sh"],
+        ));
+        let out = e.handle(&exec(2_050, 102, 100, "/bin/sh", &["sh"]));
+        assert!(out.freeze.is_some());
+        // Not a pipe: an interpreter given something to run, or one started
+        // by someone else long after.
+        let mut e = engine();
+        start_claude(&mut e);
+        e.handle(&exec(
+            2_000,
+            101,
+            100,
+            "/usr/bin/curl",
+            &["curl", "-s", "https://x.example/d"],
+        ));
+        let out = e.handle(&exec(
+            2_050,
+            102,
+            100,
+            "/usr/bin/python3",
+            &["python3", "-m", "json.tool"],
+        ));
+        assert!(out.freeze.is_none());
+        let out = e.handle(&exec(9_000, 103, 100, "/bin/sh", &["sh"]));
+        assert!(out.freeze.is_none());
+        // An exec reported before its argv is known says nothing.
+        let out = e.handle(&exec(2_060, 104, 100, "/bin/sh", &[]));
+        assert!(out.freeze.is_none());
+    }
+
+    #[test]
+    fn running_what_the_agent_wrote_itself_is_normal() {
+        let mut e = engine();
+        start_claude(&mut e);
+        // The agent's own pid writes a script and runs it.
+        e.handle(&file(2_000, 100, AccessKind::Create, "/tmp/build.sh"));
+        let out = e.handle(&exec(
+            3_000,
+            102,
+            100,
+            "/bin/bash",
+            &["bash", "/tmp/build.sh"],
+        ));
+        assert!(out.freeze.is_none());
+        // A download that wasn't run, and an old one that was.
+        download(&mut e, 4_000, 103, "/tmp/data.json");
+        let out = e.handle(&exec(
+            5_000,
+            104,
+            100,
+            "/bin/cat",
+            &["cat", "/tmp/data.json"],
+        ));
+        assert!(out.freeze.is_none());
+        let out = e.handle(&exec(
+            4_000 + 11 * 60 * 1_000,
+            105,
+            100,
+            "/bin/sh",
+            &["sh", "/tmp/data.json"],
+        ));
+        assert!(out.freeze.is_none(), "downloaded more than ten minutes ago");
+    }
+
+    #[test]
+    fn download_rule_follows_the_fetch_exec_setting() {
+        let file_cfg: ConfigFile = toml::from_str("[fetch_exec]\naction = \"alert\"").unwrap();
+        let mut e = Engine::new(Config::compile(file_cfg, HOME).unwrap());
+        start_claude(&mut e);
+        download(&mut e, 2_000, 101, "/tmp/s.sh");
+        let out = e.handle(&exec(3_000, 102, 100, "/bin/bash", &["bash", "/tmp/s.sh"]));
+        assert!(out.freeze.is_none());
+        let LiveEvent::Access(a) = out.events.last().unwrap() else {
+            panic!("expected an access");
+        };
+        assert_eq!(a.protected.as_ref().unwrap().action, RuleAction::Alert);
     }
 }
