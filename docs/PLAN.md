@@ -310,6 +310,14 @@ commands) and deny where it can't (Gemini CLI, Cursor file reads). Unreadable co
 change Sentinel's config or an agent's hook settings (any tool but the
 read-only ones, shell commands included) asks first, or is denied where the
 agent can't ask, so an agent can't switch the checks off.
+Paths are also read from curl's `@file` forms, `--opt=value`, `file://` URLs,
+`$(…)`, code given to a shell or interpreter as text (shells recursively, three
+deep; other languages by their string literals) and `cmd /c`. A protected
+path given to a network program (`curl`, `wget`, `irm`/`iwr`, `nc`, `socat`,
+`ssh`, `scp`, `sftp`, `rsync`, ...) or piped into one, or named in inline code
+that uses the network, asks whatever the rule's action (a `block` rule still
+denies). Options whose file the program keeps (`ssh -i`, `curl -o`/`--cert`)
+are left out.
 
 ### Known gaps
 - `sentinel run` is macOS only (it needs `sandbox-exec`, which Apple deprecates
@@ -335,8 +343,11 @@ agent can't ask, so an agent can't switch the checks off.
   `>` redirect form (`curl … > f && sh f`), paths the hook can't see through
   (variables other than `$HOME`, runtime-built names), and `curl … | sh` in
   the watcher (only the hook sees a pipe). What the script then reads is still
-  watched by the protected rules, which is the backstop. Nothing here sees the
-  upload itself.
+  watched by the protected rules, which is the backstop. The hook sees an
+  upload only on the command line (a protected file given or piped to a
+  network program); a script that reads and sends one is caught by the
+  rules on the read, not the send. A folder sent whole (`rsync -a . host:`)
+  isn't looked inside.
 - Agents launched before Sentinel are detected but their earlier accesses are lost.
 - On macOS and Windows the OS reports an access after it happened, so a freeze
   stops what comes next, not the access that triggered it.

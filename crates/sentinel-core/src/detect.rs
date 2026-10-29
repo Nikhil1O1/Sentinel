@@ -194,7 +194,7 @@ pub fn entry<'a>(program_path: &str, args: &'a [String]) -> Entry<'a> {
         return Entry::Inline;
     }
     let shell = SHELLS.contains(&name.as_str());
-    let (inline, values) = (inline_letters(&name), option_values(&name));
+    let values = option_values(&name);
     // `bash -s` reads its code from its input and keeps the operands as
     // parameters.
     let mut from_stdin = false;
@@ -210,16 +210,10 @@ pub fn entry<'a>(program_path: &str, args: &'a [String]) -> Entry<'a> {
             };
         }
         if arg.starts_with('-') || (shell && arg.starts_with('+')) {
-            let bundle = arg
-                .strip_prefix('-')
-                .filter(|b| !b.starts_with('-') && b.chars().all(|c| c.is_ascii_alphanumeric()));
-            let inline_option = arg.eq_ignore_ascii_case("-command")
-                || ["--eval", "--print", "--command"].contains(&arg.as_str())
-                || bundle.is_some_and(|b| b.chars().last().is_some_and(|c| inline.contains(c)));
-            if inline_option {
+            if is_inline_option(&name, arg) {
                 return Entry::Inline;
             }
-            if shell && bundle.is_some_and(|b| b.contains('s')) {
+            if shell && short_options(arg).is_some_and(|b| b.contains('s')) {
                 from_stdin = true;
             }
             if values.contains(&arg.as_str()) {
@@ -235,6 +229,35 @@ pub fn entry<'a>(program_path: &str, args: &'a [String]) -> Entry<'a> {
     }
     Entry::Stdin
 }
+/// `-lc` as its letters, `lc`; `None` for a long option or anything else.
+fn short_options(arg: &str) -> Option<&str> {
+    arg.strip_prefix('-')
+        .filter(|b| !b.starts_with('-') && b.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Is `arg` the option that gives the interpreter `name` its code (or, for
+/// `python -m`, its module) as text?
+fn is_inline_option(name: &str, arg: &str) -> bool {
+    let inline = inline_letters(name);
+    arg.eq_ignore_ascii_case("-command")
+        || ["--eval", "--print", "--command"].contains(&arg)
+        || short_options(arg).is_some_and(|b| b.chars().last().is_some_and(|c| inline.contains(c)))
+}
+
+/// The code a shell or interpreter is given as text: what follows `-c`,
+/// `-e` or `-Command`, or all of `eval`'s words.
+pub fn code(program_path: &str, args: &[String]) -> Option<String> {
+    let name = program(program_path);
+    if ["eval", "iex", "invoke-expression"].contains(&name.as_str()) {
+        return Some(args.join(" "));
+    }
+    if !is_runner(program_path) || entry(program_path, args) != Entry::Inline {
+        return None;
+    }
+    let at = args.iter().position(|a| is_inline_option(&name, a))?;
+    args.get(at + 1).cloned()
+}
+
 /// Is `word` the option that gives a shell or interpreter the code to run
 /// as text: `-c`, `-lc`, PowerShell's `-Command`?
 pub fn is_command_flag(word: &str) -> bool {
@@ -434,6 +457,22 @@ mod tests {
         }
         // `-e` is errexit to a shell, not code.
         assert_eq!(entry("bash -e /tmp/x"), script("/tmp/x"));
+    }
+
+    #[test]
+    fn code_given_as_text() {
+        let code = |line: &str| {
+            let w = words(line);
+            super::code(&w[0], &w[1..])
+        };
+        assert_eq!(code("bash -lc x").as_deref(), Some("x"));
+        assert_eq!(code("node -e x y").as_deref(), Some("x"));
+        assert_eq!(code("python3 -u -c x").as_deref(), Some("x"));
+        assert_eq!(code("pwsh -Command x").as_deref(), Some("x"));
+        assert_eq!(code("eval a b").as_deref(), Some("a b"));
+        assert_eq!(code("bash x.sh"), None);
+        assert_eq!(code("bash -c"), None);
+        assert_eq!(code("cat -c x"), None);
     }
 
     #[test]

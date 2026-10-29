@@ -163,6 +163,14 @@ reads `.env` files and SSH keys. A download that is only read (`curl … | jq`,
 refuses these. In the live view, running a file a session downloaded raises an
 alert for agents without hooks too.
 
+It also asks before a command sends a protected file over the network, even
+when that file's rule only alerts: `curl -d @.env`, `curl -F f=@key`,
+`wget --post-file`, `cat .env | nc`, `scp .env host:`, or a `python -c` /
+`node -e` one-liner that opens the file and uses the network. Keys a command
+only logs in with (`ssh -i`, `curl --cert`) don't count. Paths inside code
+given as text (`bash -c "…"`, `python -c "…"`, `eval`, `cmd /c`, `$(…)`) are
+checked like any other.
+
 ## Platforms
 
 | | Watch | Pause | Refuse before access |
