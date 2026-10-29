@@ -1,0 +1,45 @@
+[
+  {
+    "agents": [
+      "Claude Code"
+    ],
+    "bytes": 4096,
+    "categories": {},
+    "changed": 0,
+    "children": [],
+    "covered": null,
+    "file": {
+      "category": "image",
+      "gone": false,
+      "kinds": [
+        "read"
+      ],
+      "refused": false,
+      "rule": null,
+      "session": "00000000-0000-7000-8000-000000000002",
+      "size": 4096,
+      "touches": [
+        {
+          "agent": "Claude Code",
+          "count": 1,
+          "first_ts": 0,
+          "kinds": [
+            "read"
+          ],
+          "last_ts": 0,
+          "outside": true
+        }
+      ]
+    },
+    "files": 1,
+    "first_ts": 0,
+    "hit": 0,
+    "is_dir": false,
+    "last_ts": 0,
+    "listed": 0,
+    "more": null,
+    "name": "a.jpg",
+    "path": "/Users/me/Pictures/a.jpg",
+    "unknown_size": 0
+  }
+]

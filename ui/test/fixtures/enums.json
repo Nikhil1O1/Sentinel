@@ -9,6 +9,18 @@
     "exec",
     "connect"
   ],
+  "categories": [
+    "secret",
+    "document",
+    "image",
+    "video",
+    "audio",
+    "message",
+    "browser",
+    "code",
+    "system",
+    "other"
+  ],
   "rule_actions": [
     "alert",
     "pause",

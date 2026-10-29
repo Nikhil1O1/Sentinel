@@ -1,6 +1,6 @@
 import { Check, Globe, Loader2, X } from "lucide-react";
 import { useState } from "react";
-import { api, type HeldConnection } from "../lib/api";
+import { api, failureReason, type HeldConnection } from "../lib/api";
 import { ago } from "../lib/format";
 
 type Verdict = "allow" | "deny";
@@ -9,7 +9,8 @@ type Verdict = "allow" | "deny";
 export function HeldBanner({ held, agentOf, offline, onAnswered }: { held: HeldConnection[]; agentOf: (sessionId: string) => string; offline: boolean; onAnswered: () => void }) {
   // The request in flight, so the clicked button can show a spinner.
   const [busy, setBusy] = useState<{ id: number; verdict: Verdict } | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // What went wrong, and for which connection: the banner stays mounted when nothing is held.
+  const [error, setError] = useState<{ id: number; text: string } | null>(null);
   if (held.length === 0) return null;
   const answer = async (id: number, verdict: Verdict) => {
     setBusy({ id, verdict });
@@ -17,8 +18,7 @@ export function HeldBanner({ held, agentOf, offline, onAnswered }: { held: HeldC
     try {
       await api.answerConnection(id, verdict);
     } catch (e) {
-      const reason = String(e instanceof Error ? e.message : e);
-      setError(`Couldn't ${verdict === "allow" ? "allow" : "refuse"} the connection: ${reason}. Check that Sentinel is still running, then try again.`);
+      setError({ id, text: `Couldn't ${verdict === "allow" ? "allow" : "refuse"} the connection: ${failureReason(e)}` });
     } finally {
       setBusy(null);
       // Show the outcome, or that it was no longer waiting.
@@ -47,9 +47,9 @@ export function HeldBanner({ held, agentOf, offline, onAnswered }: { held: HeldC
           </button>
         </div>
       ))}
-      {error && (
+      {error && held.some((h) => h.id === error.id) && (
         <div role="alert" className="text-[12px] text-rose-600 dark:text-rose-400">
-          {error}
+          {error.text}
         </div>
       )}
     </div>

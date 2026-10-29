@@ -1,0 +1,409 @@
+{
+  "agents": [
+    "Claude Code",
+    "Codex"
+  ],
+  "generation": 11,
+  "node": {
+    "agents": [
+      "Claude Code",
+      "Codex"
+    ],
+    "bytes": 4096,
+    "categories": {
+      "code": {
+        "bytes": 0,
+        "files": 2
+      },
+      "image": {
+        "bytes": 4096,
+        "files": 1
+      },
+      "secret": {
+        "bytes": 0,
+        "files": 2
+      }
+    },
+    "changed": 1,
+    "children": [
+      {
+        "agents": [
+          "Claude Code",
+          "Codex"
+        ],
+        "bytes": 0,
+        "categories": {
+          "code": {
+            "bytes": 0,
+            "files": 2
+          }
+        },
+        "changed": 1,
+        "children": [
+          {
+            "agents": [
+              "Claude Code"
+            ],
+            "bytes": 0,
+            "categories": {
+              "code": {
+                "bytes": 0,
+                "files": 1
+              }
+            },
+            "changed": 1,
+            "children": [],
+            "covered": null,
+            "file": {
+              "category": "code",
+              "gone": false,
+              "kinds": [
+                "write",
+                "create"
+              ],
+              "refused": false,
+              "rule": null,
+              "session": "00000000-0000-7000-8000-000000000002",
+              "size": null,
+              "touches": [
+                {
+                  "agent": "Claude Code",
+                  "count": 2,
+                  "first_ts": 0,
+                  "kinds": [
+                    "write",
+                    "create"
+                  ],
+                  "last_ts": 0,
+                  "outside": false
+                }
+              ]
+            },
+            "files": 1,
+            "first_ts": 0,
+            "hit": 0,
+            "is_dir": false,
+            "last_ts": 0,
+            "listed": 0,
+            "more": null,
+            "name": "app.ts",
+            "path": "/Users/me/code/app.ts",
+            "unknown_size": 1
+          },
+          {
+            "agents": [
+              "Codex"
+            ],
+            "bytes": 0,
+            "categories": {
+              "code": {
+                "bytes": 0,
+                "files": 1
+              }
+            },
+            "changed": 0,
+            "children": [],
+            "covered": null,
+            "file": {
+              "category": "code",
+              "gone": false,
+              "kinds": [
+                "read"
+              ],
+              "refused": false,
+              "rule": null,
+              "session": "00000000-0000-7000-8000-000000000001",
+              "size": null,
+              "touches": [
+                {
+                  "agent": "Codex",
+                  "count": 1,
+                  "first_ts": 0,
+                  "kinds": [
+                    "read"
+                  ],
+                  "last_ts": 0,
+                  "outside": false
+                }
+              ]
+            },
+            "files": 1,
+            "first_ts": 0,
+            "hit": 0,
+            "is_dir": false,
+            "last_ts": 0,
+            "listed": 0,
+            "more": null,
+            "name": "b.ts",
+            "path": "/Users/me/code/b.ts",
+            "unknown_size": 1
+          }
+        ],
+        "covered": null,
+        "file": null,
+        "files": 2,
+        "first_ts": 0,
+        "hit": 0,
+        "is_dir": true,
+        "last_ts": 0,
+        "listed": 0,
+        "more": null,
+        "name": "code",
+        "path": "/Users/me/code",
+        "unknown_size": 2
+      },
+      {
+        "agents": [
+          "Claude Code"
+        ],
+        "bytes": 0,
+        "categories": {
+          "secret": {
+            "bytes": 0,
+            "files": 1
+          }
+        },
+        "changed": 0,
+        "children": [
+          {
+            "agents": [
+              "Claude Code"
+            ],
+            "bytes": 0,
+            "categories": {
+              "secret": {
+                "bytes": 0,
+                "files": 1
+              }
+            },
+            "changed": 0,
+            "children": [],
+            "covered": {
+              "action": "alert",
+              "rule": "Cloud credentials"
+            },
+            "file": {
+              "category": "secret",
+              "gone": false,
+              "kinds": [
+                "read"
+              ],
+              "refused": false,
+              "rule": "Cloud credentials",
+              "session": "00000000-0000-7000-8000-000000000002",
+              "size": null,
+              "touches": [
+                {
+                  "agent": "Claude Code",
+                  "count": 1,
+                  "first_ts": 0,
+                  "kinds": [
+                    "read"
+                  ],
+                  "last_ts": 0,
+                  "outside": true
+                }
+              ]
+            },
+            "files": 1,
+            "first_ts": 0,
+            "hit": 1,
+            "is_dir": false,
+            "last_ts": 0,
+            "listed": 0,
+            "more": null,
+            "name": "credentials",
+            "path": "/Users/me/.aws/credentials",
+            "unknown_size": 1
+          }
+        ],
+        "covered": {
+          "action": "alert",
+          "rule": "Cloud credentials"
+        },
+        "file": null,
+        "files": 1,
+        "first_ts": 0,
+        "hit": 1,
+        "is_dir": true,
+        "last_ts": 0,
+        "listed": 0,
+        "more": null,
+        "name": ".aws",
+        "path": "/Users/me/.aws",
+        "unknown_size": 1
+      },
+      {
+        "agents": [
+          "Claude Code"
+        ],
+        "bytes": 0,
+        "categories": {
+          "secret": {
+            "bytes": 0,
+            "files": 1
+          }
+        },
+        "changed": 0,
+        "children": [
+          {
+            "agents": [
+              "Claude Code"
+            ],
+            "bytes": 0,
+            "categories": {
+              "secret": {
+                "bytes": 0,
+                "files": 1
+              }
+            },
+            "changed": 0,
+            "children": [],
+            "covered": {
+              "action": "alert",
+              "rule": "SSH keys"
+            },
+            "file": {
+              "category": "secret",
+              "gone": false,
+              "kinds": [
+                "read"
+              ],
+              "refused": true,
+              "rule": "SSH keys",
+              "session": "00000000-0000-7000-8000-000000000002",
+              "size": null,
+              "touches": [
+                {
+                  "agent": "Claude Code",
+                  "count": 1,
+                  "first_ts": 0,
+                  "kinds": [
+                    "read"
+                  ],
+                  "last_ts": 0,
+                  "outside": true
+                }
+              ]
+            },
+            "files": 1,
+            "first_ts": 0,
+            "hit": 1,
+            "is_dir": false,
+            "last_ts": 0,
+            "listed": 0,
+            "more": null,
+            "name": "id_rsa",
+            "path": "/Users/me/.ssh/id_rsa",
+            "unknown_size": 1
+          }
+        ],
+        "covered": {
+          "action": "alert",
+          "rule": "SSH keys"
+        },
+        "file": null,
+        "files": 1,
+        "first_ts": 0,
+        "hit": 1,
+        "is_dir": true,
+        "last_ts": 0,
+        "listed": 0,
+        "more": null,
+        "name": ".ssh",
+        "path": "/Users/me/.ssh",
+        "unknown_size": 1
+      },
+      {
+        "agents": [
+          "Claude Code"
+        ],
+        "bytes": 4096,
+        "categories": {
+          "image": {
+            "bytes": 4096,
+            "files": 1
+          }
+        },
+        "changed": 0,
+        "children": [
+          {
+            "agents": [
+              "Claude Code"
+            ],
+            "bytes": 4096,
+            "categories": {
+              "image": {
+                "bytes": 4096,
+                "files": 1
+              }
+            },
+            "changed": 0,
+            "children": [],
+            "covered": null,
+            "file": {
+              "category": "image",
+              "gone": false,
+              "kinds": [
+                "read"
+              ],
+              "refused": false,
+              "rule": null,
+              "session": "00000000-0000-7000-8000-000000000002",
+              "size": 4096,
+              "touches": [
+                {
+                  "agent": "Claude Code",
+                  "count": 1,
+                  "first_ts": 0,
+                  "kinds": [
+                    "read"
+                  ],
+                  "last_ts": 0,
+                  "outside": true
+                }
+              ]
+            },
+            "files": 1,
+            "first_ts": 0,
+            "hit": 0,
+            "is_dir": false,
+            "last_ts": 0,
+            "listed": 0,
+            "more": null,
+            "name": "a.jpg",
+            "path": "/Users/me/Pictures/a.jpg",
+            "unknown_size": 0
+          }
+        ],
+        "covered": null,
+        "file": null,
+        "files": 1,
+        "first_ts": 0,
+        "hit": 0,
+        "is_dir": true,
+        "last_ts": 0,
+        "listed": 0,
+        "more": null,
+        "name": "Pictures",
+        "path": "/Users/me/Pictures",
+        "unknown_size": 0
+      }
+    ],
+    "covered": null,
+    "file": null,
+    "files": 5,
+    "first_ts": 0,
+    "hit": 2,
+    "is_dir": true,
+    "last_ts": 0,
+    "listed": 0,
+    "more": null,
+    "name": "me",
+    "path": "/Users/me",
+    "unknown_size": 4
+  },
+  "path": "/Users/me",
+  "since": 0,
+  "trimmed": 0
+}

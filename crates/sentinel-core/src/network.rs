@@ -5,8 +5,11 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 
 /// Hosts an agent normally needs: its own API and login, and the package
-/// registries it installs from. `*.` matches subdomains only. Deliberately
-/// not here: `raw.githubusercontent.com`, where anyone can host a script.
+/// registries it installs from. `*.` matches subdomains only. Not here:
+/// `raw.githubusercontent.com`, and Google's storage hosts
+/// (`*.googleapis.com` would cover them), where anyone can put files or send
+/// them. `github.com` itself takes anyone's files too (repositories,
+/// releases), which a list of hosts can't tell apart: a known gap.
 pub const KNOWN_HOSTS: &[&str] = &[
     "anthropic.com",
     "*.anthropic.com",
@@ -17,7 +20,10 @@ pub const KNOWN_HOSTS: &[&str] = &[
     "chatgpt.com",
     "*.chatgpt.com",
     "accounts.google.com",
-    "*.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+    "cloudcode-pa.googleapis.com",
     "registry.npmjs.org",
     "pypi.org",
     "files.pythonhosted.org",
@@ -32,6 +38,29 @@ pub fn normalize(host: &str) -> String {
         .trim_end_matches(']')
         .trim_end_matches('.')
         .to_ascii_lowercase()
+}
+
+/// Is `pattern` something the policy can match: a host name, `*.` and a
+/// domain, or an IP address? A URL, `host:port` or a path never would, and
+/// quietly allowing nothing is worse than refusing it.
+pub fn check_pattern(pattern: &str) -> Result<(), &'static str> {
+    let bare = pattern.strip_prefix("*.").unwrap_or(pattern);
+    if pattern == bare && normalize(bare).parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    if bare.is_empty() {
+        Err("it is empty")
+    } else if bare.contains("://") {
+        Err("write the host name alone, without a scheme")
+    } else if bare.contains('/') {
+        Err("a host name has no path")
+    } else if bare.contains(':') {
+        Err("a host name has no port: hosts are allowed whatever the port")
+    } else if bare.contains(|c: char| c.is_whitespace() || "*@?#".contains(c)) {
+        Err("only a leading `*.` is a wildcard, and a host name has no spaces or user name")
+    } else {
+        Ok(())
+    }
 }
 
 /// Does `host` match `pattern`: the same name, or for `*.example.com` any
@@ -148,6 +177,57 @@ mod tests {
         }
         for host in ["raw.githubusercontent.com", "example.com", "1.2.3.4"] {
             assert_eq!(p.decide(host), Decision::Hold, "{host}");
+        }
+    }
+
+    /// Where anyone can put files, or send them, isn't the agent's own service.
+    #[test]
+    fn storage_and_hosting_services_are_not_known() {
+        let p = HostPolicy::new(&[], true);
+        for host in [
+            "storage.googleapis.com",
+            "some-bucket.storage.googleapis.com",
+            "drive.googleapis.com",
+            "raw.githubusercontent.com",
+            "gist.githubusercontent.com",
+        ] {
+            assert_eq!(p.decide(host), Decision::Hold, "{host}");
+        }
+        // What the agents' own tools talk to.
+        for host in [
+            "generativelanguage.googleapis.com",
+            "oauth2.googleapis.com",
+            "accounts.google.com",
+        ] {
+            assert_eq!(p.decide(host), Decision::Pass, "{host}");
+        }
+    }
+
+    #[test]
+    fn only_host_patterns_that_can_match_are_accepted() {
+        for ok in [
+            "example.com",
+            "*.example.com",
+            "localhost",
+            "10.0.0.5",
+            "::1",
+            "[::1]",
+        ] {
+            assert_eq!(check_pattern(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "",
+            "*",
+            "*.",
+            "https://example.com",
+            "example.com:443",
+            "example.com/path",
+            "*example.com",
+            "ex*.com",
+            "a b",
+            "user@example.com",
+        ] {
+            assert!(check_pattern(bad).is_err(), "{bad:?}");
         }
     }
 

@@ -1,11 +1,11 @@
-import { Bell, ScrollText, ShieldCheck } from "lucide-react";
+import { Bell, FolderTree, ScrollText, ShieldCheck } from "lucide-react";
 import type { SessionSummary, Status } from "../lib/api";
 import { ago, basename, count, n } from "../lib/format";
-import { sessionHash } from "../lib/route";
+import { seenHash, sessionHash } from "../lib/route";
 import { AgentBadge } from "./AgentBadge";
 
 export type SessionTab = "map" | "network" | "processes";
-export type Route = { view: "session"; id: string; tab: SessionTab } | { view: "alerts" } | { view: "rules" } | { view: "home" };
+export type Route = { view: "session"; id: string; tab: SessionTab } | { view: "seen"; path: string | null } | { view: "alerts" } | { view: "rules" } | { view: "home" };
 
 export function Sidebar({
   status,
@@ -35,6 +35,7 @@ export function Sidebar({
       </div>
 
       <nav className="space-y-0.5 px-2 pb-2">
+        <NavLink href={seenHash()} active={route.view === "seen"} icon={<FolderTree className="size-4" />} label="What AI has seen" />
         <NavLink href="#/alerts" active={route.view === "alerts"} icon={<Bell className="size-4" />} label="Protected hits" badge={alertCount} />
         <NavLink href="#/rules" active={route.view === "rules"} icon={<ScrollText className="size-4" />} label="Rules" />
       </nav>

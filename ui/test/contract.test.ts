@@ -7,14 +7,21 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
+  CATEGORIES,
   KINDS,
   type Access,
+  type CategoryTotals,
   type HeldConnection,
   type LiveEvent,
   type PathEntry,
   type ProcessInfo,
   type RuleHit,
+  type RuleSnippet,
   type Rules,
+  type SeenFile,
+  type SeenNode,
+  type SeenResponse,
+  type SeenTouch,
   type SessionDetail,
   type SessionInfo,
   type SessionSummary,
@@ -96,6 +103,7 @@ const accessFields: Fields<Access> = {
   is_dir: bool,
   protected: nullable(ruleHit),
   refused: optional(bool),
+  size: optional(num),
 };
 const access = shape<Access>(accessFields);
 const sessionInfo: Fields<SessionInfo> = {
@@ -136,6 +144,79 @@ const pathEntry = shape<PathEntry>({
   protected: nullable(str),
   refused: optional(bool),
   processes: list(str),
+});
+
+const seenTouch = shape<SeenTouch>({ agent: str, outside: bool, kinds: list(oneOf(KINDS)), first_ts: num, last_ts: num, count: num });
+const seenFile = shape<SeenFile>({
+  category: oneOf(CATEGORIES),
+  kinds: list(oneOf(KINDS)),
+  size: nullable(num),
+  rule: nullable(str),
+  refused: bool,
+  gone: bool,
+  session: str,
+  touches: list(seenTouch),
+});
+const categoryTotals = shape<CategoryTotals>({ files: num, bytes: num });
+/** An object whose keys are categories, each with its totals (the server leaves out categories with no files). */
+const categories: Check = (v) => {
+  if (kindOf(v) !== "object") return `expected object, got ${kindOf(v)}`;
+  for (const [k, totals] of Object.entries(v as object)) {
+    if (!CATEGORIES.includes(k as (typeof CATEGORIES)[number])) return `unexpected category ${k}`;
+    const bad = categoryTotals(totals);
+    if (bad) return `${k}: ${bad}`;
+  }
+  return null;
+};
+// A node holds nodes, so the check refers to itself.
+const seenNode: Check = (v) => seenNodeShape(v);
+const seenNodeShape: Check = shape<SeenNode>({
+  name: str,
+  path: str,
+  is_dir: bool,
+  files: num,
+  bytes: num,
+  unknown_size: num,
+  listed: num,
+  changed: num,
+  hit: num,
+  first_ts: num,
+  last_ts: num,
+  agents: list(str),
+  categories,
+  covered: nullable(ruleHit),
+  file: nullable(seenFile),
+  children: list(seenNode),
+  more: nullable(shape<NonNullable<SeenNode["more"]>>({ count: num, files: num, bytes: num })),
+});
+const walk = (n: SeenNode, visit: (n: SeenNode) => void) => {
+  visit(n);
+  n.children.forEach((c) => walk(c, visit));
+};
+
+test("what AI has seen", () => {
+  expectValid(
+    "seen",
+    shape<SeenResponse>({ path: str, since: nullable(num), trimmed: num, generation: num, agents: list(str), node: seenNode }),
+    fixture("seen"),
+  );
+  const nodes: SeenNode[] = [];
+  walk((fixture("seen") as SeenResponse).node, (n) => nodes.push(n));
+  // The sample has one of each thing the page draws differently.
+  assert.ok(nodes.some((n) => n.file === null && n.is_dir), "a folder with no record of its own");
+  assert.ok(nodes.some((n) => n.file?.size !== null && n.file?.size !== undefined), "a file with a size");
+  assert.ok(nodes.some((n) => n.file !== null && n.file.size === null), "a file without one");
+  assert.ok(nodes.some((n) => n.covered !== null), "a path a rule covers");
+  assert.ok(nodes.some((n) => n.hit > 0), "a protected hit");
+  assert.ok(nodes.some((n) => n.file?.touches.some((t) => t.outside)), "something outside the project");
+  assert.ok(new Set(nodes.map((n) => n.file?.category).filter(Boolean)).size >= 3, "several kinds of file");
+});
+
+test("what AI has seen: search and rule snippets", () => {
+  expectValid("search", list(seenNode), fixture("seen-search"));
+  assert.equal((fixture("seen-search") as SeenNode[]).length, 1);
+  expectValid("rule", shape<RuleSnippet>({ toml: str, covered: nullable(ruleHit), is_dir: bool }), fixture("seen-rule"));
+  assert.match((fixture("seen-rule") as RuleSnippet).toml, /^\[\[protect\]\]\nname = /);
 });
 
 test("status", () => {
@@ -228,7 +309,8 @@ test("live events: every kind the UI handles, and no others", () => {
 });
 
 test("enums list the same values on both sides", () => {
-  const enums = fixture("enums") as { access_kinds: string[]; rule_actions: string[] };
+  const enums = fixture("enums") as { access_kinds: string[]; rule_actions: string[]; categories: string[] };
   assert.deepEqual([...KINDS], enums.access_kinds);
+  assert.deepEqual([...CATEGORIES], enums.categories);
   assert.deepEqual(["alert", "pause", "block"], enums.rule_actions);
 });

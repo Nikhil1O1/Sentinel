@@ -87,6 +87,31 @@ mod unix {
     }
 
     #[test]
+    fn an_allowed_host_that_could_never_match_is_refused_up_front() {
+        let home = tempfile::tempdir().unwrap();
+        for bad in ["https://example.com", "example.com:443", "example.com/x"] {
+            let mut cmd = sentinel(home.path());
+            cmd.args([
+                "run",
+                "--no-sandbox",
+                "--port",
+                "0",
+                "--allow-host",
+                bad,
+                "--",
+                "true",
+            ]);
+            let done = run(cmd);
+            assert_eq!(done.code, Some(1), "{bad}: {}", done.stderr);
+            assert!(
+                done.stderr.contains("--allow-host"),
+                "{bad}: {}",
+                done.stderr
+            );
+        }
+    }
+
+    #[test]
     fn an_agent_with_no_connections_is_told_so() {
         let home = tempfile::tempdir().unwrap();
         let done = run_sh(home.path(), "true");
@@ -118,6 +143,8 @@ mod unix {
         );
     }
 
+    /// Where there is no sandbox to check, the marker is taken at its word.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn inside_another_run_it_starts_the_program_directly() {
         let home = tempfile::tempdir().unwrap();
@@ -219,6 +246,64 @@ mod sandbox {
         // would. curl exits 7 when the connection is refused at once.
         let done = sandboxed(&home, "/usr/bin/curl -s -m 5 --noproxy '*' http://1.1.1.1/");
         assert_eq!(done.code, Some(7), "{}", done.stderr);
+    }
+
+    /// A program in the sandbox that starts `sentinel run` (a shim) gets its
+    /// program started as it is: a second sandbox can't be applied.
+    #[test]
+    fn inside_another_run_it_starts_the_program_directly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = with_vault(tmp.path());
+        let mut cmd = sentinel(&home);
+        cmd.args(["run", "--port", "0", "--config"])
+            .arg(home.join("rules.toml"))
+            .args(["--", env!("CARGO_BIN_EXE_sentinel"), "run", "--port", "0"])
+            .args(["--", "sh", "-c", "echo inner:$HTTPS_PROXY"]);
+        let done = run(cmd);
+        assert_eq!(done.code, Some(0), "{}", done.stderr);
+        let proxy = done
+            .stdout
+            .trim()
+            .strip_prefix("inner:")
+            .unwrap_or_default();
+        assert!(proxy.starts_with("http://127.0.0.1:"), "{}", done.stdout);
+        assert_eq!(
+            done.stderr.matches("/auth?token=").count(),
+            1,
+            "no second page"
+        );
+        let port = proxy.rsplit(':').next().unwrap();
+        assert!(
+            done.stderr.contains(&format!("127.0.0.1:{port}")),
+            "the outer proxy"
+        );
+    }
+
+    /// The marker is only believed inside a sandbox: anything can set it.
+    #[test]
+    fn the_marker_outside_a_sandbox_does_not_skip_the_sandbox() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = with_vault(tmp.path());
+        let mut cmd = sentinel(&home);
+        cmd.env("SENTINEL_RUN", "1")
+            .args(["run", "--port", "0", "--"])
+            .args([
+                "/usr/bin/curl",
+                "-s",
+                "-m",
+                "5",
+                "--noproxy",
+                "*",
+                "http://1.1.1.1/",
+            ]);
+        let done = run(cmd);
+        assert_eq!(
+            done.code,
+            Some(7),
+            "started without the sandbox: {}",
+            done.stderr
+        );
+        assert!(done.stderr.contains("SENTINEL_RUN"), "{}", done.stderr);
     }
 
     #[test]

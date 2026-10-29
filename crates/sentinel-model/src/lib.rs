@@ -143,6 +143,11 @@ pub struct Access {
     /// or changed (Linux block rules).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+    /// The file's size in bytes when it was opened for reading or run, where
+    /// the OS reports it. Absent for writes (the size seen is from before
+    /// them), creates, listings, and on Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// What the live stream carries, one JSON object per message.
@@ -225,6 +230,7 @@ mod tests {
                     action: RuleAction::Alert,
                 }),
                 refused: false,
+                size: None,
             }),
             LiveEvent::SensorStatus {
                 running: false,

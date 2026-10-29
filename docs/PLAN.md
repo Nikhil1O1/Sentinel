@@ -47,6 +47,16 @@ It runs on your machine only. Nothing is uploaded.
    program launched with `sentinel run` doesn't need it, for `block` paths
    that cover a whole folder or file). A system-wide network filter is not
    planned.
+7. **What AI has seen.** Done. One page that shows everything any AI tool has
+   touched on this machine, across all sessions: a folder tree beside a map of
+   coloured blocks, like TreeSize. Colour says what a file is (secrets,
+   documents, photos, video, audio, mail, browser data, code); block size is
+   the number of files or the amount of data. Filters narrow it by AI tool,
+   time, read versus changed, and "outside the project"; any file or folder
+   can be turned into a rule to paste into the settings. File sizes are
+   recorded from now on, on macOS and Linux. Not done: sizes on Windows, the
+   page changing your settings itself, and history older than what the event
+   log keeps.
 
 ---
 
@@ -56,8 +66,8 @@ It runs on your machine only. Nothing is uploaded.
 | Crate | Role |
 |---|---|
 | `sentinel-model` | Shared types: access kinds, sessions, live events; credential masking for command lines. |
-| `sentinel-sensor` | OS event sources normalized to `SensorEvent` (exec/fork/exit/file access). macOS: `eslogger` JSON. Linux: `fanotify`. Windows: ETW. Also replays recorded `eslogger` output. |
-| `sentinel-core` | Config and rules, the engine (process tree, sessions, per-path aggregation), the JSONL event journal, freezing, the program lists behind download-then-run detection (`detect`) and the host policy behind `sentinel run` (`network`). |
+| `sentinel-sensor` | OS event sources normalized to `SensorEvent` (exec/fork/exit/file access, with the file's size where the OS gives it). macOS: `eslogger` JSON. Linux: `fanotify`. Windows: ETW. Also replays recorded `eslogger` output. |
+| `sentinel-core` | Config and rules, the engine (process tree, sessions, per-path aggregation), the JSONL event journal, freezing, the program lists behind download-then-run detection (`detect`), the host policy behind `sentinel run` (`network`), the tree of every path any session touched (`ledger`) and the kinds of file it colours by (`category`). |
 | `sentinel-cli` | `sentinel` binary: `watch`, `serve`, `replay`, `demo`, `hook claude-code`, `rules`, `run` (sandbox launcher and proxy), `shims`. Local web server with JSON API and Server-Sent Events; embeds the UI. |
 | `ui/` | React + Tailwind web page, built into the binary. |
 
@@ -111,7 +121,15 @@ command can take a machine's secrets, so it is checked in both places.
   - a shell, `eval` or `source` is handed the output of a fetch
     (`sh -c "$(curl …)"`, `bash <(curl …)`);
   - or the text given to `sh -c` / `eval` (up to three levels) does any of
-    that. `sudo`, `env` and similar prefixes are looked through.
+    that, including a file downloaded earlier on the line. `NAME=value`
+    settings and prefixes such as `sudo` (with its options), `env`, `timeout`
+    and `nice` are looked through, and so is a `(…)` or `{ …; }` group before
+    a pipe (`(curl …) | sh`, `echo "$(curl …)" | sh`).
+
+  Only a shell's or interpreter's first operand is its script: after
+  `curl -o data.json … && python3 analyze.py data.json` it is `analyze.py`
+  that runs, so that is not flagged. Code given in an option (`-c`, `-e`, `-m`)
+  isn't a script either. The watcher uses the same rule (`detect::entry`).
 
   This is regardless of `preset`: the hook can only ask, and a `block` rule
   still denies first. Fetchers are `curl`, `wget`, `irm`, `iwr`; runners are
@@ -122,14 +140,20 @@ Unprivileged; it hosts its own hub and web server (default port 7879, a free
 port if taken, never the watcher's 7878) because it can't write the root
 watcher's journal, so its sessions show in its own page, not the watcher's.
 It starts the command under `sandbox-exec` with a profile that
-- allows everything, then denies outbound network, then allows this machine
-  (`localhost:*` and unix sockets, which keeps DNS working), then denies the
-  Sentinel page's port and the Docker socket (a way around the proxy);
-  `--block-dns` also denies the `mDNSResponder` socket;
+- allows everything, then denies outbound network, then allows this machine's
+  TCP ports (`localhost:*`) and the one unix socket names are looked up
+  through (`mDNSResponder`), then denies the Sentinel page's port.
+  Every other unix socket is closed: a program outside the sandbox that
+  listens on one (tmux, a container runtime) could be asked to run anything
+  unsandboxed. `--block-dns` closes the lookup socket too. The order of these
+  rules matters (the sandbox only applies the page's deny after a unix-socket
+  rule; `run.rs` says why and the tests check it);
 - denies reads and writes of every folder or file a `block` rule covers whole
   (patterns like `**/.env` can't be expressed and are left to the watcher and
-  hooks), with `except` entries that name one file allowed again; later rules
-  win, so the denies come after the allows. Paths are given in their real and
+  hooks), with `except` entries that name one file allowed again, unless
+  another block rule covers it and doesn't except it. Rules are ordered from
+  the shallowest path to the deepest, so a deeper rule decides and a deny
+  follows an allow of the same path. Paths are given in their real and
   symlink-resolved spellings, since the sandbox matches real paths.
 
 The agent gets `HTTP(S)_PROXY`/`ALL_PROXY`, `NO_PROXY=localhost,127.0.0.1,::1`,
@@ -137,15 +161,22 @@ The agent gets `HTTP(S)_PROXY`/`ALL_PROXY`, `NO_PROXY=localhost,127.0.0.1,::1`,
 the proxy is the only way out whatever the program does with its proxy settings:
 a program that ignores them fails to connect rather than going around. A
 `sentinel run` started inside one (a shim called by the agent) runs its program
-directly, because a second sandbox can't be applied.
+directly, because a second sandbox can't be applied. The marker is only
+believed when the process really is inside a sandbox (`sandbox_check`), since
+anything can set it; otherwise it is ignored with a note.
 
 The proxy (`proxy.rs`) takes `CONNECT host:port` and plain `http://` requests
 (rewritten for the server, one request per connection). Per host,
 `network::HostPolicy` decides: known hosts (built-ins such as `*.anthropic.com`,
 `api.openai.com`, `registry.npmjs.org`, `github.com`; `[network] allow`;
-`--allow-host`; loopback) and hosts already used pass; with `--strict-network`
-or `preset = "strict"` anything else is held. `raw.githubusercontent.com` is
-deliberately not built in. The first connection to each host is recorded as an
+`--allow-host`) and hosts already used pass; with `--strict-network`
+or `preset = "strict"` anything else is held. Allowed hosts must be bare names
+(`example.com`, `*.example.com`): a URL or `host:port` is an error, not a
+silent non-match. `raw.githubusercontent.com` and Google's storage hosts are
+deliberately not built in. This machine itself (`localhost`, loopback
+addresses, and any name that resolves to one) is refused: the agent reaches
+it directly, and through the proxy it would reach what the sandbox blocks (the
+Sentinel page). The first connection to each host is recorded as an
 `Access` of kind `connect` with path `host:port`; a held one carries the hit
 "Unknown outbound host" (pause), but it is the connection that waits, not the
 process, so nothing is frozen. The session is the one for the launched process
@@ -155,13 +186,73 @@ attributed to it, not to individual children.
 Held connections are listed at `GET /api/connections` and answered with `POST
 /api/connections/{id}/allow|deny`, behind the same cookie and the same
 "not from inside a watched session" peer check as resume and kill (applied
-whether or not freezing is on). Unanswered holds are refused after two
-minutes. The UI shows them as a banner and the hosts in a Network tab.
+whether or not freezing is on). Connections to one host share one question
+and one answer; one that hangs up while waiting stops being held. Unanswered
+holds are refused after two minutes. The UI shows them as a banner and the
+hosts in a Network tab.
 
 `sentinel shims install [names]` writes `~/.sentinel/bin/<name>` =
 `exec <sentinel> run -- <name> "$@"` for each agent rule that is a plain
 program name; `run` finds the real program on `PATH` without that folder, so a
 shim never calls itself. `shims uninstall` removes only files it wrote.
+
+### What AI has seen
+The engine forgets ended sessions and keeps paths per session, so a question
+across all of them needs its own record: the **ledger** (`ledger.rs`).
+
+- **Feeding it.** It is fed the same `LiveEvent`s the journal records (session
+  starts and accesses), so replaying the journal rebuilds it (`restore` fills
+  the engine and the ledger from one pass). In the hub it lives behind its own
+  mutex and a thread applies events to it in batches, sent from
+  `publish_locked`, the one place every event passes. Queries never take the
+  engine's lock, which Linux holds for every gated `open`.
+- **What it holds.** A trie of path components (a root above `/` and Windows
+  drive letters). A path touched by an agent keeps one entry per agent and
+  inside/outside the session's working folder: which kinds of access, first and
+  last time, how many. That is what makes filters combine exactly (Codex, and
+  changed, and last week, and outside its project). It also keeps the latest
+  size, the rule it matched, whether it was refused, whether it was deleted or
+  moved away, its category, and the last session. Case is folded where the OS is
+  case-insensitive, and `/private/tmp` is `/tmp`. Connections are not paths.
+- **Renames and temporary files.** A rename marks the source gone and creates
+  the destination with the source's size, each end with its own rule. A path
+  that was created and then went away without ever being read (an editor's
+  save) is hidden and is the first to be dropped. Something that existed and
+  was deleted stays, marked.
+- **Limits.** About 250,000 paths (roughly 80 MB). Over that it compacts to 90%:
+  temporary paths first, then those touched longest ago. Protected paths and
+  secrets are never dropped. What was dropped is counted and shown. A session
+  whose start has rotated out of the journal is recorded as "Unknown tool".
+- **Queries.** `view` walks a subtree once to weigh it, opens the folders
+  holding the most first until a budget of about 2,000 nodes is spent (the
+  treemap) or one level (a row of the tree), and sums the rest into "N more".
+  A 255,000-file ledger answers in about 40 ms (release build; the
+  `--ignored` timing test in `ledger.rs`). Each returned path also says which
+  rule covers it *now*, which can be newer than the rule it matched then.
+- **Sizes.** `SensorEvent::File` and `Access` carry `size`. eslogger reports the
+  size in the stat of an open, clone, copy or hard link source, and fanotify
+  fstats the file it was handed. A write's size, taken at open, is from before
+  the write, so only reads (and, on Linux, the close after a write) carry one.
+  Windows and programs that are run (exec) carry none. Journals from before
+  this have none; the page counts those as files without a size.
+- **Categories (`category.rs`).** From the path alone: secrets (key files,
+  `.env`, credential folders, shell history, and data files named for
+  passwords), documents, photos, video, audio, mail and chat, browser data,
+  code and text, apps and system (programs, dependencies, build output, the
+  AI tools' own folders), other. A secret-sounding name only counts for data
+  files, so `auth.ts` is code.
+- **The page.** `#/seen/<encoded path>`. A folder tree (lazy: each open folder
+  is asked for its own children) beside a squarified treemap (`treemap.ts`);
+  folders that only hold one folder are drawn as one block. Click selects,
+  double-click or Enter opens, Backspace goes up. Filters and the kinds legend
+  go to the server; the answer is cached per ledger generation. The page
+  refreshes when new accesses arrive, at most every few seconds, and only
+  while it is visible.
+- **Protecting what you find.** The detail panel asks `/api/seen/rule` for a
+  `[[protect]]` entry (`config::protect_snippet`: `~` for home, `/**` for a
+  folder, glob and TOML characters escaped; a test compiles the output). The
+  page never writes the config. Agent hooks read it on the next call; the
+  watcher on its next start.
 
 ### Pausing
 On a `pause` (or, where refusing isn't possible, `block`) hit the engine asks
@@ -175,7 +266,7 @@ sessions are thawed when Sentinel exits (Ctrl-C, SIGTERM, SIGHUP, panic).
 ### Storage
 Every live event is appended to `journal.jsonl` (owner-only on Unix, rotated
 at 256 MB, three rotated files kept) by a writer thread and replayed through
-the engine on start. Ended sessions are kept in memory up to 500 of them and
+the engine on start. The ledger is memory only and rebuilt from the journal at start, so after a restart it holds what the journal holds; while running it can hold more. Ended sessions are kept in memory up to 500 of them and
 about 400,000 entries (paths, processes, feed items, alerts) together; the
 oldest go first and stay in the journal until it rotates. Pids Sentinel has stopped are recorded in `frozen.json`
 and thawed on the next start if Sentinel was killed. Data dir: `/Library/Application
@@ -188,6 +279,11 @@ Enter for another); it is exchanged for a separate random secret in an
 `HttpOnly`, `SameSite=Strict` cookie that every API call needs.
 Requests whose `Host` isn't loopback are refused (DNS rebinding), POSTs with a
 foreign `Origin` are refused.
+
+`GET /api/seen` (a folder's tree across all sessions, with `path`, `size`,
+`agent`, `since`, `only`, `outside`, `category` and `depth`), `GET
+/api/seen/search` and `GET /api/seen/rule` are read-only and sit behind the same
+cookie as the rest.
 
 ### Agent hooks
 `sentinel hook claude-code|gemini-cli|cursor` runs as the agent's pre-tool hook
@@ -210,7 +306,11 @@ agent can't ask, so an agent can't switch the checks off.
   invisible, and HTTPS isn't opened. Holding applies to every unknown host
   under strict mode, not only after the agent read something protected. DNS
   lookups still work by default, so data can leak in hostnames unless
-  `--block-dns` is used; other unix sockets stay reachable. Only the first
+  `--block-dns` is used. Unix sockets and the machine's own TCP ports are the
+  ways out that were closed or checked; a local daemon reachable over a
+  loopback port (`DOCKER_HOST=tcp://localhost:…`) still is, and asking another
+  program to act for the agent by other means (Apple Events, `open`) has not
+  been tested. Only the first
   connection to a host is recorded, and plain `http://` through the proxy is one
   request per connection. Agents started by full path, desktop apps, and
   anything not started through `run` are unaffected; so is you running the agent
@@ -239,3 +339,10 @@ agent can't ask, so an agent can't switch the checks off.
   journal relies on `%ProgramData%` permissions rather than owner-only mode.
 - A session whose start has rotated out of every kept journal file (about
   1 GB of history) is not restored.
+- "What AI has seen" only knows what the sensors reported: opens, not reads,
+  so a file opened and never read counts as read; a path's category comes from
+  its name, not its contents; sizes are missing on Windows, for writes and for
+  anything recorded before they were captured; "outside the project" is
+  unknown where a session's working folder is (Windows). Numbers shrink after
+  a restart to what the journal holds, and, over the cap, the oldest ordinary
+  paths are dropped.

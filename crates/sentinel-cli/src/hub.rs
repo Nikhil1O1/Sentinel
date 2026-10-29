@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use sentinel_core::freeze::{self, Signal};
 use sentinel_core::journal::Journal;
-use sentinel_core::{Engine, FreezeRequest};
+use sentinel_core::{Engine, FreezeRequest, Ledger};
 use sentinel_model::{now_ms, LiveEvent, RuleAction, RuleHit, SessionId};
 use sentinel_sensor::{RunningProcess, SensorEvent};
 use serde::Serialize;
@@ -71,6 +71,14 @@ pub enum Released {
     PausedAgain,
 }
 
+enum LedgerMsg {
+    Event(LiveEvent),
+    /// Answered once everything sent before it has been applied; only tests
+    /// ask (`sync_ledger`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Sync(mpsc::Sender<()>),
+}
+
 enum Write {
     Event(LiveEvent),
     Frozen(Vec<i32>),
@@ -79,6 +87,11 @@ enum Write {
 
 pub struct Hub {
     engine: Mutex<Engine>,
+    /// Every path any session touched. Separate from the engine so that
+    /// answering a query never holds up the sensor (or, on Linux, a gated
+    /// open); a thread applies events to it a batch at a time.
+    ledger: Arc<Mutex<Ledger>>,
+    ledger_tx: Mutex<mpsc::Sender<LedgerMsg>>,
     writer: Option<Mutex<mpsc::Sender<Write>>>,
     tx: broadcast::Sender<LiveEvent>,
     status: Mutex<Status>,
@@ -89,27 +102,39 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(engine: Engine, mode: &'static str, freeze: bool) -> Arc<Self> {
-        Self::build(engine, None, mode, freeze)
+        let ledger = Ledger::new(engine.shared_config());
+        Self::build(engine, ledger, None, mode, freeze)
+    }
+
+    /// A hub over an engine and ledger both restored from the journal.
+    pub fn restored(engine: Engine, ledger: Ledger, mode: &'static str, freeze: bool) -> Arc<Self> {
+        Self::build(engine, ledger, None, mode, freeze)
     }
 
     /// A hub that journals every event and records frozen pids in
     /// `frozen_file`, both from a background writer thread.
     pub fn with_journal(
         engine: Engine,
+        ledger: Ledger,
         journal: Journal,
         frozen_file: PathBuf,
         freeze: bool,
     ) -> Arc<Self> {
-        Self::build(engine, Some((journal, frozen_file)), "live", freeze)
+        Self::build(engine, ledger, Some((journal, frozen_file)), "live", freeze)
     }
 
     fn build(
         engine: Engine,
+        ledger: Ledger,
         journal: Option<(Journal, PathBuf)>,
         mode: &'static str,
         freeze: bool,
     ) -> Arc<Self> {
         let (tx, _) = broadcast::channel(4096);
+        let ledger = Arc::new(Mutex::new(ledger));
+        let (ltx, lrx) = mpsc::channel();
+        let fed = Arc::clone(&ledger);
+        std::thread::spawn(move || ledger_loop(fed, lrx));
         let writer = journal.map(|(journal, frozen_file)| {
             let (wtx, wrx) = mpsc::channel();
             std::thread::spawn(move || write_loop(journal, frozen_file, wrx));
@@ -117,6 +142,8 @@ impl Hub {
         });
         Arc::new(Self {
             engine: Mutex::new(engine),
+            ledger,
+            ledger_tx: Mutex::new(ltx),
             writer,
             tx,
             status: Mutex::new(Status {
@@ -135,6 +162,27 @@ impl Hub {
 
     pub fn engine(&self) -> MutexGuard<'_, Engine> {
         self.engine.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The ledger of everything sessions touched. Held only while a query
+    /// walks it, never together with the engine.
+    pub fn ledger(&self) -> MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until the ledger has applied everything published so far.
+    #[cfg(test)]
+    pub fn sync_ledger(&self) {
+        let (done_tx, done_rx) = mpsc::channel();
+        let sent = self
+            .ledger_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(LedgerMsg::Sync(done_tx))
+            .is_ok();
+        if sent {
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -255,6 +303,14 @@ impl Hub {
     }
 
     fn publish_locked(&self, events: &[LiveEvent]) {
+        {
+            let ledger = self.ledger_tx.lock().unwrap_or_else(|e| e.into_inner());
+            for event in events {
+                if matches!(event, LiveEvent::Access(_) | LiveEvent::SessionStarted(_)) {
+                    let _ = ledger.send(LedgerMsg::Event(event.clone()));
+                }
+            }
+        }
         if let Some(writer) = &self.writer {
             let writer = writer.lock().unwrap_or_else(|e| e.into_inner());
             for event in events {
@@ -455,6 +511,39 @@ fn same_process(pid: i32, started_at: i64) -> bool {
         .is_some_and(|p| (p.start_time() as i64) * 1000 <= started_at + 1000)
 }
 
+/// Apply events to the ledger in batches, so a burst of accesses takes the
+/// ledger's lock once, and a query waits for at most one batch.
+fn ledger_loop(ledger: Arc<Mutex<Ledger>>, rx: mpsc::Receiver<LedgerMsg>) {
+    const BATCH: usize = 1024;
+    while let Ok(first) = rx.recv() {
+        let mut batch = vec![first];
+        while batch.len() < BATCH {
+            match rx.try_recv() {
+                Ok(m) => batch.push(m),
+                Err(_) => break,
+            }
+        }
+        let mut done = Vec::new();
+        {
+            let mut ledger = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            for msg in batch {
+                match msg {
+                    // A bug in the ledger must not stop it taking later events.
+                    LedgerMsg::Event(event) => {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            ledger.apply(&event)
+                        }));
+                    }
+                    LedgerMsg::Sync(tx) => done.push(tx),
+                }
+            }
+        }
+        for tx in done {
+            let _ = tx.send(());
+        }
+    }
+}
+
 fn write_loop(mut journal: Journal, frozen_file: PathBuf, rx: mpsc::Receiver<Write>) {
     let mut failed = false;
     loop {
@@ -501,6 +590,7 @@ fn write_loop(mut journal: Journal, frozen_file: PathBuf, rx: mpsc::Receiver<Wri
 mod tests {
     use super::*;
     use sentinel_core::config::{ConfigFile, ProtectRule};
+    use sentinel_core::ledger::{Filter, Shape};
     use sentinel_core::Config;
     use sentinel_model::AccessKind;
 
@@ -557,6 +647,7 @@ mod tests {
             to_path: None,
             is_dir: false,
             refused: false,
+            size: None,
         });
         let id = h.engine().sessions().next().unwrap().info.id;
         assert!(h.engine().session(&id).unwrap().paused.is_some());
@@ -671,6 +762,7 @@ mod tests {
             to_path: None,
             is_dir: false,
             refused: false,
+            size: None,
         });
         assert!(
             stopped_within(a, Duration::from_secs(2)),
@@ -713,6 +805,7 @@ mod tests {
             to_path: None,
             is_dir: false,
             refused: false,
+            size: None,
         };
         assert!(!h.gate(&open(500)));
         assert!(h.gate(&open(600)), "not an agent process");
@@ -755,8 +848,11 @@ mod tests {
 
     fn journaled_hub(dir: &std::path::Path, freeze: bool) -> (Arc<Hub>, PathBuf, PathBuf) {
         let (journal_path, frozen) = (dir.join("journal.jsonl"), dir.join("frozen.json"));
+        let engine = Engine::new(pausing_config());
+        let ledger = Ledger::new(engine.shared_config());
         let hub = Hub::with_journal(
-            Engine::new(pausing_config()),
+            engine,
+            ledger,
             Journal::open(&journal_path).unwrap(),
             frozen.clone(),
             freeze,
@@ -779,15 +875,59 @@ mod tests {
             to_path: None,
             is_dir: false,
             refused: false,
+            size: None,
         });
         h.flush();
 
         let mut restored = Engine::new(pausing_config());
-        let skipped = sentinel_core::journal::load(&journal_path, |e| restored.apply(&e)).unwrap();
+        let mut restored_ledger = Ledger::new(restored.shared_config());
+        let skipped = sentinel_core::journal::load(&journal_path, |e| {
+            restored.apply(&e);
+            restored_ledger.apply(&e);
+        })
+        .unwrap();
         assert_eq!(skipped, 0);
         let s = restored.sessions().next().expect("session restored");
         assert_eq!(s.info.agent, "Claude Code");
         assert_eq!(s.summary().alerts, 1);
+
+        // What was recorded live and what the journal rebuilds agree.
+        h.sync_ledger();
+        let view = |l: &Ledger| {
+            let v = l.view("/home/me", &Filter::default(), Shape::Map).unwrap();
+            serde_json::to_value(v.node).unwrap()
+        };
+        let live = view(&h.ledger());
+        assert_eq!(live["files"], 1);
+        assert_eq!(live["hit"], 1);
+        assert_eq!(live, view(&restored_ledger));
+    }
+
+    #[test]
+    fn the_ledger_follows_what_is_published_without_the_engine_lock() {
+        let h = hub(false);
+        h.handle(&exec(4242, 1, "/usr/local/bin/claude"));
+        h.handle(&SensorEvent::File {
+            ts: now_ms(),
+            pid: 4242,
+            ppid: 1,
+            executable: String::new(),
+            kind: AccessKind::Read,
+            path: "/home/me/Pictures/a.jpg".into(),
+            to_path: None,
+            is_dir: false,
+            refused: false,
+            size: Some(2_048),
+        });
+        h.sync_ledger();
+        // Holding the engine does not stop a query.
+        let _engine = h.engine();
+        let v = h
+            .ledger()
+            .view("/home/me", &Filter::default(), Shape::Map)
+            .unwrap();
+        assert_eq!((v.node.files, v.node.bytes), (1, 2_048));
+        assert_eq!(v.node.agents, ["Claude Code"]);
     }
 
     /// The pids recorded in `frozen_file`, once `holds(pids)` is true. The
@@ -827,6 +967,7 @@ mod tests {
             to_path: None,
             is_dir: false,
             refused: false,
+            size: None,
         });
         let paused = recorded_when(&frozen, |p| p.contains(&a));
         let id = h.engine().sessions().next().unwrap().info.id;

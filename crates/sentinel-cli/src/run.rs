@@ -54,45 +54,51 @@ fn spellings(path: &str) -> Vec<String> {
     out
 }
 
+/// The unix socket programs resolve names through. Every other unix socket
+/// is closed: a program outside the sandbox that listens on one (tmux, a
+/// container runtime) can be asked to run anything, unsandboxed.
+const DNS_SOCKET: &str = "/private/var/run/mDNSResponder";
+
+/// Stands in for [`DNS_SOCKET`] under `--block-dns`: a path nothing listens on.
+const NO_SOCKET: &str = "/private/var/run/sentinel-no-such-socket";
+
 /// The sandbox profile: everything allowed except outbound network (this
-/// machine stays reachable, apart from the Sentinel page and the Docker
-/// socket, which would be a way around the proxy), and the `block` paths.
-/// Later rules win, so the denies come after the allows.
-pub fn sandbox_profile(block: &BlockPaths, ui_port: u16, home: &str, block_dns: bool) -> String {
+/// machine's own TCP ports stay reachable, apart from the Sentinel page,
+/// which would be a way around the proxy; unix sockets only for name
+/// lookups), and the `block` paths. Later rules win, so the file rules are
+/// ordered from the shallowest path to the deepest, and a deny comes after an
+/// allow of the same path: what a rule names more precisely decides.
+pub fn sandbox_profile(block: &BlockPaths, ui_port: u16, block_dns: bool) -> String {
     let mut p = String::new();
     p.push_str("(version 1)\n(allow default)\n(deny network-outbound)\n");
     p.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
-    p.push_str("(allow network-outbound (remote unix-socket))\n");
+    // The unix-socket allow has to come between the loopback allow and the
+    // deny of the page's port: found by testing, without it the sandbox lets
+    // connections to that port through. (Unix sockets are denied anyway, by
+    // the rule at the top.)
+    let socket = if block_dns { NO_SOCKET } else { DNS_SOCKET };
+    p.push_str(&format!(
+        "(allow network-outbound (remote unix-socket (path-literal \"{socket}\")))\n"
+    ));
     p.push_str(&format!(
         "(deny network-outbound (remote ip \"localhost:{ui_port}\"))\n"
     ));
-    let docker = format!("{home}/.docker/run/docker.sock");
-    for socket in [
-        "/var/run/docker.sock",
-        "/private/var/run/docker.sock",
-        docker.as_str(),
-    ] {
-        if let Some(q) = quote(socket) {
-            p.push_str(&format!(
-                "(deny network-outbound (remote unix-socket (path-literal {q})))\n"
-            ));
-        }
-    }
-    if block_dns {
-        p.push_str(
-            "(deny network-outbound (remote unix-socket \
-             (path-literal \"/private/var/run/mDNSResponder\")))\n",
-        );
-    }
-    for path in block.deny.iter().flat_map(|p| spellings(p)) {
-        if let Some(q) = quote(&path) {
-            p.push_str(&format!("(deny file-read* file-write* (subpath {q}))\n"));
-        }
-    }
-    for path in block.allow.iter().flat_map(|p| spellings(p)) {
-        if let Some(q) = quote(&path) {
-            p.push_str(&format!("(allow file-read* file-write* (subpath {q}))\n"));
-        }
+    let denies = block.deny.iter().map(|path| (path, true));
+    let allows = block.allow.iter().map(|path| (path, false));
+    let mut rules: Vec<(usize, bool, String)> = denies
+        .chain(allows)
+        .flat_map(|(path, deny)| spellings(path).into_iter().map(move |s| (s, deny)))
+        .filter_map(|(path, deny)| {
+            let depth = path.split('/').filter(|c| !c.is_empty()).count();
+            quote(&path).map(|q| (depth, deny, q))
+        })
+        .collect();
+    rules.sort();
+    for (_, deny, q) in rules {
+        let action = if deny { "deny" } else { "allow" };
+        p.push_str(&format!(
+            "({action} file-read* file-write* (subpath {q}))\n"
+        ));
     }
     p
 }
@@ -177,7 +183,9 @@ pub fn default_shim_names(config: &Config) -> Vec<String> {
         .filter(|m| !m.contains(['/', '\\', '*']))
         .cloned()
         .collect();
-    names.dedup();
+    // A rule of your own may name a program the built-in ones do.
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.clone()));
     names
 }
 
@@ -234,6 +242,10 @@ pub fn uninstall_shims(home: &str) -> anyhow::Result<Vec<String>> {
 
 /// Run `argv` under Sentinel; returns the exit code to exit with.
 pub fn run(opts: RunOptions, config: Config, home: &str) -> anyhow::Result<i32> {
+    for host in &opts.allow_host {
+        sentinel_core::network::check_pattern(host)
+            .map_err(|why| anyhow::anyhow!("--allow-host {host:?}: {why}"))?;
+    }
     let shims = shim_dir(home);
     let path = std::env::var_os("PATH").unwrap_or_default();
     let name = opts.argv.first().context("no command given")?;
@@ -243,8 +255,15 @@ pub fn run(opts: RunOptions, config: Config, home: &str) -> anyhow::Result<i32> 
 
     // Already inside a sentinel run: the sandbox and proxy are in force for
     // this program too, and a second sandbox can't be applied inside one.
+    // Anything can set the variable, so where the sandbox can be checked for,
+    // it has to be there.
     if std::env::var_os("SENTINEL_RUN").is_some() {
-        return exec_directly(&program, &opts.argv);
+        if opts.no_sandbox || !cfg!(target_os = "macos") || in_sandbox() {
+            return exec_directly(&program, &opts.argv);
+        }
+        eprintln!(
+            "sentinel: SENTINEL_RUN is set but this isn't inside a sandbox, so it is ignored"
+        );
     }
     if !opts.no_sandbox && !cfg!(target_os = "macos") {
         bail!(
@@ -289,7 +308,7 @@ pub fn run(opts: RunOptions, config: Config, home: &str) -> anyhow::Result<i32> 
         }
         c
     } else {
-        let profile = sandbox_profile(&block, ui_port, home, opts.block_dns);
+        let profile = sandbox_profile(&block, ui_port, opts.block_dns);
         let mut c = Command::new("/usr/bin/sandbox-exec");
         c.arg("-p").arg(profile).arg(&program);
         c
@@ -365,6 +384,27 @@ pub fn run(opts: RunOptions, config: Config, home: &str) -> anyhow::Result<i32> 
         }
     }
     Ok(status.code().unwrap_or(1))
+}
+
+/// Is this process under a sandbox profile (that of an outer `sentinel run`)?
+#[cfg(target_os = "macos")]
+fn in_sandbox() -> bool {
+    extern "C" {
+        fn sandbox_check(
+            pid: libc::pid_t,
+            operation: *const libc::c_char,
+            kind: libc::c_int,
+            ...
+        ) -> libc::c_int;
+    }
+    // SAFETY: asks the kernel about this process; a null operation with kind
+    // 0 means "is it sandboxed at all".
+    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) != 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn in_sandbox() -> bool {
+    false
 }
 
 fn is_addr_in_use(e: &anyhow::Error) -> bool {
@@ -459,7 +499,7 @@ mod tests {
             deny: s(&["/Users/me/.ssh", "/Users/me/we\"ird"]),
             allow: s(&["/Users/me/.ssh/known_hosts"]),
         };
-        let p = sandbox_profile(&block, 7879, "/Users/me", false);
+        let p = sandbox_profile(&block, 7879, false);
         let at = |needle: &str| p.find(needle).unwrap_or_else(|| panic!("{needle} in\n{p}"));
         assert!(p.starts_with("(version 1)\n(allow default)\n(deny network-outbound)\n"));
         // Denies come after the allows they carve out of.
@@ -472,9 +512,42 @@ mod tests {
             p.contains(r#"(subpath "/Users/me/we\"ird")"#),
             "quotes are escaped"
         );
-        assert!(p.contains("/Users/me/.docker/run/docker.sock"));
-        assert!(!p.contains("mDNSResponder"), "DNS stays open by default");
-        assert!(sandbox_profile(&block, 1, "/h", true).contains("mDNSResponder"));
+        // The only unix socket that is let through is the name service, and
+        // `--block-dns` closes that too.
+        assert_eq!(p.matches("unix-socket").count(), 1, "{p}");
+        assert!(p.contains(DNS_SOCKET));
+        assert!(!sandbox_profile(&block, 1, true).contains(DNS_SOCKET));
+        // Between the loopback allow and the deny of the page's port.
+        assert!(at("localhost:*") < at("unix-socket") && at("unix-socket") < at("localhost:7879"));
+    }
+
+    #[test]
+    fn deeper_file_rules_come_later_and_a_deny_follows_an_allow_of_the_same_path() {
+        let block = BlockPaths {
+            deny: s(&["/a", "/a/b/c", "/a/x"]),
+            allow: s(&["/a/b", "/a/x"]),
+        };
+        let p = sandbox_profile(&block, 1, true);
+        let rules: Vec<(&str, &str)> = p
+            .lines()
+            .filter(|l| l.contains("file-read*"))
+            .map(|l| {
+                (
+                    l.trim_start_matches('(').split(' ').next().unwrap(),
+                    l.split('"').nth(1).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rules,
+            [
+                ("deny", "/a"),
+                ("allow", "/a/b"),
+                ("allow", "/a/x"),
+                ("deny", "/a/x"),
+                ("deny", "/a/b/c"),
+            ]
+        );
     }
 
     #[test]
@@ -483,7 +556,7 @@ mod tests {
             deny: s(&["/bad\npath", "/fine"]),
             allow: vec![],
         };
-        let p = sandbox_profile(&block, 1, "/h", false);
+        let p = sandbox_profile(&block, 1, false);
         assert!(!p.contains("bad") && p.contains("(subpath \"/fine\")"));
     }
 
@@ -593,6 +666,19 @@ mod tests {
     }
 
     #[test]
+    fn a_program_two_agent_rules_name_gets_one_shim() {
+        let file: ConfigFile =
+            toml::from_str("[[agent]]\nname = \"Mine\"\nmatch = [\"claude\", \"mytool\"]").unwrap();
+        let names = default_shim_names(&Config::compile(file, "/Users/me").unwrap());
+        assert_eq!(
+            names.iter().filter(|n| *n == "claude").count(),
+            1,
+            "{names:?}"
+        );
+        assert!(names.iter().any(|n| n == "mytool"));
+    }
+
+    #[test]
     fn shim_names_come_from_the_agent_rules() {
         let file = ConfigFile {
             protect: vec![ProtectRule {
@@ -663,26 +749,34 @@ mod tests {
         #[test]
         fn the_internet_and_the_sentinel_page_are_out_but_this_machine_is_not() {
             let (open, ui) = (server(), server());
-            let profile = sandbox_profile(&BlockPaths::default(), ui, "/Users/me", false);
-            let url = |port: u16| format!("http://127.0.0.1:{port}/");
+            // The page's port is only kept out by a rule whose effect depends
+            // on where it sits in the profile, so check both ways it is built.
+            for block_dns in [false, true] {
+                let profile = sandbox_profile(&BlockPaths::default(), ui, block_dns);
+                let url = |port: u16| format!("http://127.0.0.1:{port}/");
 
-            let (code, out) = run_in(&profile, "/usr/bin/curl", &["-s", "-m", "5", &url(open)]);
-            assert_eq!((code, out.as_str()), (0, "ok"), "loopback works");
-            let (code, _) = run_in(&profile, "/usr/bin/curl", &["-s", "-m", "5", &url(ui)]);
-            assert_ne!(code, 0, "the Sentinel page is off limits");
-            let (code, _) = run_in(
-                &profile,
-                "/usr/bin/curl",
-                &["-s", "-m", "5", "http://1.1.1.1/"],
-            );
-            assert_eq!(code, 7, "outbound is refused at once, not timed out");
-            // Children inherit it.
-            let (code, _) = run_in(
-                &profile,
-                "/bin/sh",
-                &["-c", "/usr/bin/curl -s -m 5 http://1.1.1.1/"],
-            );
-            assert_eq!(code, 7);
+                let (code, out) = run_in(&profile, "/usr/bin/curl", &["-s", "-m", "5", &url(open)]);
+                assert_eq!(
+                    (code, out.as_str()),
+                    (0, "ok"),
+                    "loopback works ({block_dns})"
+                );
+                let (code, _) = run_in(&profile, "/usr/bin/curl", &["-s", "-m", "5", &url(ui)]);
+                assert_ne!(code, 0, "the Sentinel page is off limits ({block_dns})");
+                let (code, _) = run_in(
+                    &profile,
+                    "/usr/bin/curl",
+                    &["-s", "-m", "5", "http://1.1.1.1/"],
+                );
+                assert_eq!(code, 7, "outbound is refused at once, not timed out");
+                // Children inherit it.
+                let (code, _) = run_in(
+                    &profile,
+                    "/bin/sh",
+                    &["-c", "/usr/bin/curl -s -m 5 http://1.1.1.1/"],
+                );
+                assert_eq!(code, 7);
+            }
         }
 
         #[test]
@@ -698,7 +792,7 @@ mod tests {
                 deny: vec![dir.to_string_lossy().into_owned()],
                 allow: vec![dir.join("known_hosts").to_string_lossy().into_owned()],
             };
-            let profile = sandbox_profile(&block, 1, "/Users/me", false);
+            let profile = sandbox_profile(&block, 1, false);
             let cat = |path: PathBuf| run_in(&profile, "/bin/cat", &[path.to_str().unwrap()]);
 
             let (code, out) = cat(dir.join("secret"));
@@ -706,6 +800,93 @@ mod tests {
             assert!(out.contains("Operation not permitted"), "{out}");
             assert_eq!(cat(dir.join("known_hosts")), (0, "hosts".to_string()));
             assert_eq!(cat(tmp.path().join("elsewhere")), (0, "fine".to_string()));
+        }
+
+        /// One rule's `except` must not open what another block rule covers.
+        #[test]
+        fn an_exception_in_one_rule_does_not_reopen_another_rules_block() {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            for (dir, file, text) in [
+                ("work/shared/secrets", "key", "secret"),
+                ("work/shared", "readme", "shared"),
+                ("work", "other", "other"),
+                ("vault/open", "note", "vault note"),
+            ] {
+                std::fs::create_dir_all(base.join(dir)).unwrap();
+                std::fs::write(base.join(dir).join(file), text).unwrap();
+            }
+            let b = base.display();
+            let file: ConfigFile = toml::from_str(&format!(
+                r#"
+                [[protect]]
+                name = "Work"
+                paths = ["{b}/work/**"]
+                except = ["{b}/work/shared"]
+                action = "block"
+
+                [[protect]]
+                name = "Secrets inside the exception"
+                paths = ["{b}/work/shared/secrets/**"]
+                action = "block"
+
+                [[protect]]
+                name = "Vault"
+                paths = ["{b}/vault/**"]
+                action = "block"
+
+                [[protect]]
+                name = "Vault, with an exception"
+                paths = ["{b}/vault/**"]
+                except = ["{b}/vault/open"]
+                action = "block"
+                "#
+            ))
+            .unwrap();
+            let paths = Config::compile(file, "/Users/me").unwrap().block_paths();
+            let profile = sandbox_profile(&paths, 1, false);
+            let cat = |path: String| run_in(&profile, "/bin/cat", &[&path]).1;
+            assert_eq!(cat(format!("{b}/work/shared/readme")), "shared", "excepted");
+            assert!(cat(format!("{b}/work/other")).contains("Operation not permitted"));
+            let key = cat(format!("{b}/work/shared/secrets/key"));
+            assert!(
+                key.contains("Operation not permitted"),
+                "another rule blocks it: {key}"
+            );
+            let note = cat(format!("{b}/vault/open/note"));
+            assert!(
+                note.contains("Operation not permitted"),
+                "the other vault rule has no exception: {note}"
+            );
+        }
+
+        /// A program outside the sandbox that listens on a unix socket (tmux,
+        /// a container runtime) can be asked to run anything unsandboxed.
+        #[test]
+        fn unix_sockets_are_closed_except_the_name_service() {
+            use std::os::unix::net::UnixListener;
+            let tmp = tempfile::tempdir().unwrap();
+            let socket = tmp.path().join("daemon.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            std::thread::spawn(move || while listener.accept().is_ok() {});
+            let connect = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\n\
+                           try:\n s.connect(sys.argv[1]); print('connected')\n\
+                           except OSError as e: print('refused', e.errno)";
+            let profile = sandbox_profile(&BlockPaths::default(), 1, false);
+            let args = ["-I", "-c", connect, socket.to_str().unwrap()];
+            let (_, out) = run_in(&profile, "/usr/bin/python3", &args);
+            assert_eq!(out.trim(), "refused 1", "a daemon's socket is out of reach");
+            // The name service is the one socket programs need.
+            let (_, out) = run_in(
+                &profile,
+                "/usr/bin/python3",
+                &[
+                    "-I",
+                    "-c",
+                    &connect.replace("sys.argv[1]", "'/private/var/run/mDNSResponder'"),
+                ],
+            );
+            assert_eq!(out.trim(), "connected");
         }
 
         #[test]
@@ -718,8 +899,8 @@ try:
     socket.getaddrinfo("example.com", 443); print("resolved")
 except OSError:
     print("failed")"#;
-            let open = sandbox_profile(&BlockPaths::default(), 1, "/h", false);
-            let closed = sandbox_profile(&BlockPaths::default(), 1, "/h", true);
+            let open = sandbox_profile(&BlockPaths::default(), 1, false);
+            let closed = sandbox_profile(&BlockPaths::default(), 1, true);
             let (_, out) = run_in(&open, "/usr/bin/python3", &["-I", "-c", resolve]);
             if out.trim() == "failed" {
                 return; // this machine has no DNS to begin with
@@ -794,11 +975,10 @@ mod props {
         fn no_path_can_break_out_of_the_profile(
             deny in proptest::collection::vec(any::<String>(), 0..4),
             allow in proptest::collection::vec(any::<String>(), 0..4),
-            home in any::<String>(),
             port in any::<u16>(),
             dns in any::<bool>(),
         ) {
-            let profile = sandbox_profile(&BlockPaths { deny, allow }, port, &home, dns);
+            let profile = sandbox_profile(&BlockPaths { deny, allow }, port, dns);
             prop_assert_eq!(literals_are_sound(&profile), Ok(()));
             prop_assert!(profile.starts_with("(version 1)\n(allow default)\n(deny network-outbound)\n"));
         }
@@ -811,7 +991,6 @@ mod props {
             let profile = sandbox_profile(
                 &BlockPaths { deny: vec![dir.clone()], allow: vec![] },
                 7879,
-                "/Users/me",
                 false,
             );
             let rule = format!("(deny file-read* file-write* (subpath {}))", quote(&dir).unwrap());

@@ -16,6 +16,11 @@ pub enum ConfigError {
     },
     #[error("invalid config: {0}")]
     Toml(#[from] toml::de::Error),
+    #[error("invalid host {pattern:?} in [network] allow: {reason}")]
+    Host {
+        pattern: String,
+        reason: &'static str,
+    },
     #[error("invalid pattern {pattern:?} in {rule:?}: {source}")]
     Pattern {
         rule: String,
@@ -339,6 +344,12 @@ impl Config {
 
     pub fn compile(file: ConfigFile, home: &str) -> Result<Self, ConfigError> {
         // Windows paths are handled with forward slashes throughout.
+        for host in &file.network.allow {
+            crate::network::check_pattern(host).map_err(|reason| ConfigError::Host {
+                pattern: host.clone(),
+                reason,
+            })?;
+        }
         let home = home.replace('\\', "/").trim_end_matches('/').to_string();
         let (mut agents, mut protect, mut ignore) = if file.replace_defaults {
             (vec![], vec![], vec![])
@@ -492,25 +503,40 @@ impl Config {
     /// rules, and the files inside them it must still allow (`except`
     /// entries that name one file). Only rules covering a whole folder or
     /// file can be expressed this way; a pattern like `**/.env` or
-    /// `~/work/**/key` is left to the watcher and the hooks.
+    /// `~/work/**/key` is left to the watcher and the hooks. An exception
+    /// only lets a path through if every other block rule that covers it
+    /// excepts it too.
     pub fn block_paths(&self) -> BlockPaths {
-        let mut out = BlockPaths::default();
-        for rule in self
+        // Each block rule's roots and exceptions, in every spelling.
+        let rules: Vec<(Vec<String>, Vec<String>)> = self
             .effective
             .protect
             .iter()
             .filter(|r| r.action == RuleAction::Block)
-        {
-            let roots = rule.paths.iter().filter_map(|p| subtree_root(p));
+            .map(|rule| {
+                let paths = |patterns: &[String]| -> Vec<String> {
+                    patterns
+                        .iter()
+                        .filter_map(|p| subtree_root(p))
+                        .flat_map(|p| expand(&p, &self.home))
+                        .collect()
+                };
+                (paths(&rule.paths), paths(&rule.except))
+            })
+            .collect();
+        let mut out = BlockPaths::default();
+        for (i, (roots, excepts)) in rules.iter().enumerate() {
             for root in roots {
-                for path in expand(&root, &self.home) {
-                    push_new(&mut out.deny, path);
-                }
+                push_new(&mut out.deny, root.clone());
             }
-            let excepts = rule.except.iter().filter_map(|p| subtree_root(p));
             for except in excepts {
-                for path in expand(&except, &self.home) {
-                    push_new(&mut out.allow, path);
+                let blocked_elsewhere = rules.iter().enumerate().any(|(j, (roots, excepts))| {
+                    j != i
+                        && roots.iter().any(|r| is_within(except, r))
+                        && !excepts.iter().any(|e| is_within(except, e))
+                });
+                if !blocked_elsewhere {
+                    push_new(&mut out.allow, except.clone());
                 }
             }
         }
@@ -541,10 +567,6 @@ fn basename(path: &str) -> &str {
         .unwrap_or(name)
 }
 
-/// Compile patterns, expanding `~` and adding the `/private` spelling that
-/// macOS reports for `/tmp`, `/var` and `/etc`.
-/// The part of a pattern before its first wildcard, cut back to a whole
-/// path component: `/home/me/.ssh/**` -> `/home/me/.ssh`.
 /// What a sandbox must refuse (`deny`) and still allow inside it (`allow`).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BlockPaths {
@@ -566,6 +588,16 @@ fn subtree_root(pattern: &str) -> Option<String> {
     (!base.is_empty() && !base.contains(['*', '?', '[', '{'])).then(|| base.to_string())
 }
 
+/// Is `path` the folder `root` or something inside it?
+fn is_within(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The part of a pattern before its first wildcard, cut back to a whole
+/// path component: `/home/me/.ssh/**` -> `/home/me/.ssh`.
 fn fixed_root(pattern: &str) -> Option<String> {
     let fixed = match pattern.find(['*', '?', '[', '{']) {
         Some(i) => &pattern[..pattern[..i].rfind('/')?],
@@ -607,6 +639,8 @@ fn compile_glob(pattern: &str) -> Result<Glob, globset::Error> {
         .build()
 }
 
+/// `pattern` with `~` expanded, and the `/private` spelling that macOS
+/// reports for `/tmp`, `/var` and `/etc` added.
 fn expand(pattern: &str, home: &str) -> Vec<String> {
     let pattern = if pattern == "~" {
         home.to_string()
@@ -630,6 +664,70 @@ fn expand(pattern: &str, home: &str) -> Vec<String> {
         .map(String::from)
         .collect();
     out.extend(dirs);
+    out
+}
+
+/// A `[[protect]]` entry that covers `path` (and everything inside it, for a
+/// folder), ready to paste into the config file. `~` stands for `home`.
+pub fn protect_snippet(path: &str, is_dir: bool, action: RuleAction, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    let shown = match path.strip_prefix(home) {
+        Some("") if !home.is_empty() => "~".to_string(),
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_string(),
+    };
+    let mut pattern = glob_escape(&shown);
+    if is_dir && !pattern.ends_with('/') {
+        pattern.push_str("/**");
+    }
+    let name = match path.trim_end_matches('/').rsplit('/').next() {
+        Some(base) if !base.is_empty() => base,
+        _ => "Protected path",
+    };
+    let action = match action {
+        RuleAction::Alert => "alert",
+        RuleAction::Pause => "pause",
+        RuleAction::Block => "block",
+    };
+    format!(
+        "[[protect]]\nname = {}\npaths = [{}]\naction = \"{action}\"\n",
+        toml_string(name),
+        toml_string(&pattern)
+    )
+}
+
+/// `s` as a pattern that matches only itself: glob characters are put in a
+/// character class, which is how globset spells a literal one.
+fn glob_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '*' | '?' | '[' | ']' | '{' | '}' | '\\' => {
+                out.push('[');
+                out.push(c);
+                out.push(']');
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `s` as a TOML basic string.
+fn toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
     out
 }
 
@@ -981,6 +1079,18 @@ mod tests {
     }
 
     #[test]
+    fn a_network_host_that_could_never_match_is_an_error() {
+        for bad in ["https://corp.example", "corp.example:443", "corp.example/x"] {
+            let file: ConfigFile =
+                toml::from_str(&format!("[network]\nallow = [\"{bad}\"]")).unwrap();
+            assert!(
+                matches!(Config::compile(file, HOME), Err(ConfigError::Host { .. })),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn block_paths_include_private_spellings_and_network_hosts_load() {
         let file: ConfigFile = toml::from_str(
             r#"
@@ -1023,5 +1133,54 @@ mod tests {
             Config::compile(bad, HOME),
             Err(ConfigError::Pattern { .. })
         ));
+    }
+
+    #[test]
+    fn a_snippet_protects_exactly_what_it_was_made_for() {
+        let cases = [
+            ("/Users/me/Documents/taxes", true, "~/Documents/taxes/**"),
+            (
+                "/Users/me/Documents/return.pdf",
+                false,
+                "~/Documents/return.pdf",
+            ),
+            ("/Users/me", true, "~/**"),
+            ("/Volumes/Backup/photos", true, "/Volumes/Backup/photos/**"),
+            (
+                "/Users/me/[draft] a*b?.pdf",
+                false,
+                "~/[[]draft[]] a[*]b[?].pdf",
+            ),
+            ("/Users/me/we\"ird {name}", true, "~/we\"ird [{]name[}]/**"),
+        ];
+        for (path, is_dir, shown) in cases {
+            for action in [RuleAction::Alert, RuleAction::Pause, RuleAction::Block] {
+                let snippet = protect_snippet(path, is_dir, action, HOME);
+                let file: ConfigFile =
+                    toml::from_str(&snippet).unwrap_or_else(|e| panic!("{snippet}: {e}"));
+                assert_eq!(file.protect.len(), 1, "{snippet}");
+                assert_eq!(file.protect[0].action, action);
+                assert_eq!(file.protect[0].paths, [shown], "{snippet}");
+                // And the rule really covers the path, and not its neighbours.
+                let config = Config::compile(file, HOME).unwrap();
+                let hit = config
+                    .protected(path)
+                    .unwrap_or_else(|| panic!("{snippet}"));
+                assert_eq!(hit.action, action);
+                if is_dir {
+                    assert!(config.protected(&format!("{path}/inside/x.txt")).is_some());
+                } else {
+                    assert!(config.protected(&format!("{path}x")).is_none(), "{snippet}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_snippet_names_the_rule_after_the_file() {
+        let snippet = protect_snippet("/Users/me/Documents/taxes", true, RuleAction::Pause, HOME);
+        assert!(snippet.contains("name = \"taxes\""), "{snippet}");
+        let root = protect_snippet("/", true, RuleAction::Alert, HOME);
+        assert!(root.contains("name = \"Protected path\""), "{root}");
     }
 }

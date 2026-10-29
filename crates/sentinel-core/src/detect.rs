@@ -36,14 +36,31 @@ const RUNNERS: &[&str] = &[
     "invoke-expression",
 ];
 
-/// Programs that run another command given after their own options.
-const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "nohup", "exec", "command", "time", "nice",
+/// Programs that run another command given after their own options, with
+/// the short options that take a value (`sudo -u root`, `nice -n 10`) and
+/// the long ones that do (written `--user root`; `--user=root` is one word).
+const WRAPPERS: &[(&str, &str, &[&str])] = &[
+    (
+        "sudo",
+        "ugpCDRTUh",
+        &[
+            "--user", "--group", "--prompt", "--chdir", "--host", "--role", "--type",
+        ],
+    ),
+    ("doas", "uC", &[]),
+    ("env", "uCSP", &["--unset", "--chdir", "--split-string"]),
+    ("nohup", "", &[]),
+    ("exec", "a", &[]),
+    ("command", "", &[]),
+    ("time", "fo", &["--format", "--output"]),
+    ("nice", "n", &["--adjustment"]),
+    ("timeout", "sk", &["--signal", "--kill-after"]),
+    ("setsid", "", &[]),
+    ("stdbuf", "ioe", &[]),
 ];
 
-/// Wrapper options that take a value (`sudo -u root`, `env -u NAME`).
-const VALUE_OPTIONS: &[&str] = &["-u", "-g", "-p", "-C", "-D", "-R", "-T", "-U", "-n", "-S"];
-
+/// The shells, which also run text read from their input.
+pub const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish"];
 /// A program's name for comparing: no folder, no `.exe`, no version
 /// (`/usr/bin/python3.12` is `python`).
 pub fn program(path: &str) -> String {
@@ -68,22 +85,156 @@ pub fn is_runner(path: &str) -> bool {
     RUNNERS.contains(&program(path).as_str())
 }
 
-/// The command a word list really runs, past `sudo`, `env` and the like.
+/// `NAME=value`, as written before a command to set its environment.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        name.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Does this option take the next word as its value? `letters` are the short
+/// options that do, `long` the long ones.
+fn takes_value(letters: &str, long: &[&str], option: &str) -> bool {
+    if option.starts_with("--") {
+        return long.contains(&option);
+    }
+    // In a bundle (`-iu root`) only the last option can take a value; one
+    // with its value attached (`-uroot`) ends in a letter that doesn't.
+    option.strip_prefix('-').is_some_and(|bundle| {
+        bundle.chars().all(|c| c.is_ascii_alphanumeric())
+            && bundle.chars().last().is_some_and(|c| letters.contains(c))
+    })
+}
+
+/// The command a word list really runs, past `NAME=value` settings and
+/// wrappers such as `sudo`, `env` and `timeout` with their options.
 pub fn unwrapped(words: &[String]) -> &[String] {
     let mut rest = words;
-    while let Some(first) = rest.first() {
-        if !WRAPPERS.contains(&program(first).as_str()) {
+    loop {
+        let settings = rest.iter().take_while(|w| is_assignment(w)).count();
+        rest = &rest[settings..];
+        let Some(first) = rest.first() else {
             break;
-        }
+        };
+        let name = program(first);
+        let Some((_, letters, long)) = WRAPPERS.iter().find(|(n, ..)| *n == name) else {
+            break;
+        };
         let mut skip = 1;
-        while let Some(option) = rest.get(skip).filter(|w| w.starts_with('-')) {
-            skip += 1 + usize::from(VALUE_OPTIONS.contains(&option.as_str()));
+        while let Some(word) = rest.get(skip) {
+            if word == "--" {
+                skip += 1;
+                break;
+            }
+            if word.len() > 1 && word.starts_with('-') {
+                skip += 1 + usize::from(takes_value(letters, long, word));
+            } else if is_assignment(word) {
+                skip += 1;
+            } else {
+                break;
+            }
+        }
+        // `timeout 60 cmd`: the duration comes before the command.
+        if name == "timeout" && rest.get(skip).is_some() {
+            skip += 1;
         }
         rest = &rest[skip.min(rest.len())..];
     }
     rest
 }
 
+/// What a shell or interpreter is going to run.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Entry<'a> {
+    /// A script file named on the command line (`sh install.sh`).
+    Script(&'a str),
+    /// Code given in an option (`sh -c text`, `node -e code`, `python -m mod`).
+    Inline,
+    /// No script: it reads its code from its input (`sh`, `python3 -`,
+    /// `bash -s -- -y`).
+    Stdin,
+}
+
+/// The options of an interpreter that give it code or a module to run
+/// instead of a script, as the last letter of a bundle (`-c`, `-lc`).
+fn inline_letters(program: &str) -> &'static str {
+    match program {
+        "python" => "cm",
+        "node" | "bun" | "deno" => "ep",
+        "ruby" => "e",
+        "perl" => "eE",
+        "php" => "r",
+        _ => "c",
+    }
+}
+
+/// The options of an interpreter that take the next word as a value, so
+/// that word isn't taken for the script.
+fn option_values(program: &str) -> &'static [&'static str] {
+    match program {
+        "python" => &["-W", "-X"],
+        "node" | "bun" | "deno" => &["-r", "--require", "--import", "--loader"],
+        "ruby" => &["-r", "-I", "-C"],
+        "perl" => &["-I"],
+        "php" => &["-d"],
+        p if SHELLS.contains(&p) => &["-o", "+o", "-O", "+O", "--rcfile", "--init-file"],
+        _ => &[],
+    }
+}
+
+/// What the shell or interpreter `program`, given `args` (the words after
+/// it), will run. Only the first operand is the script: `python3 a.py b.json`
+/// runs `a.py` and reads `b.json`.
+pub fn entry<'a>(program_path: &str, args: &'a [String]) -> Entry<'a> {
+    let name = program(program_path);
+    if name == "eval" {
+        return Entry::Inline;
+    }
+    let shell = SHELLS.contains(&name.as_str());
+    let (inline, values) = (inline_letters(&name), option_values(&name));
+    // `bash -s` reads its code from its input and keeps the operands as
+    // parameters.
+    let mut from_stdin = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "-" {
+            return Entry::Stdin;
+        }
+        if arg == "--" {
+            return match args.next() {
+                Some(script) if !from_stdin => Entry::Script(script),
+                _ => Entry::Stdin,
+            };
+        }
+        if arg.starts_with('-') || (shell && arg.starts_with('+')) {
+            let bundle = arg
+                .strip_prefix('-')
+                .filter(|b| !b.starts_with('-') && b.chars().all(|c| c.is_ascii_alphanumeric()));
+            let inline_option = arg.eq_ignore_ascii_case("-command")
+                || ["--eval", "--print", "--command"].contains(&arg.as_str())
+                || bundle.is_some_and(|b| b.chars().last().is_some_and(|c| inline.contains(c)));
+            if inline_option {
+                return Entry::Inline;
+            }
+            if shell && bundle.is_some_and(|b| b.contains('s')) {
+                from_stdin = true;
+            }
+            if values.contains(&arg.as_str()) {
+                args.next();
+            }
+            continue;
+        }
+        return if from_stdin {
+            Entry::Stdin
+        } else {
+            Entry::Script(arg)
+        };
+    }
+    Entry::Stdin
+}
 /// Is `word` the option that gives a shell or interpreter the code to run
 /// as text: `-c`, `-lc`, PowerShell's `-Command`?
 pub fn is_command_flag(word: &str) -> bool {
@@ -106,27 +257,55 @@ pub fn fetch_outputs(words: &[String]) -> Vec<String> {
         return Vec::new();
     };
     let curl = program(first) == "curl";
+    // The short options that take a value, the one that names the output
+    // file, and its long spelling.
+    let (value_letters, file_letter, file_long) = if curl {
+        ("AbcCdeEFHKmoPQrtTuUwxXyYz", 'o', "--output")
+    } else {
+        ("aABDeiIlOoPQRtTUwXY", 'O', "--output-document")
+    };
     let mut out = Vec::new();
     let mut remote_name = false;
     let mut i = 1;
     while i < words.len() {
-        let w = words[i].as_str();
-        // curl -o FILE writes FILE and curl -O writes the URL's file name;
-        // wget -O FILE writes FILE and wget -o FILE is only its log.
-        let takes_file = if curl {
-            bundle_ends(w, 'o') || w == "--output"
-        } else {
-            bundle_ends(w, 'O') || w == "--output-document"
-        };
-        if takes_file {
-            if let Some(file) = words.get(i + 1) {
-                out.push(file.clone());
-                i += 1;
-            }
-        } else if curl && (bundle_ends(w, 'O') || w == "--remote-name") {
-            remote_name = true;
-        }
+        let word = words[i].as_str();
         i += 1;
+        if let Some(long) = word.strip_prefix("--") {
+            match long.split_once('=') {
+                Some((name, value)) if format!("--{name}") == file_long => {
+                    out.push(value.to_string());
+                }
+                None if word == file_long => {
+                    out.extend(words.get(i).cloned());
+                    i += 1;
+                }
+                None if curl && long == "remote-name" => remote_name = true,
+                _ => {}
+            }
+            continue;
+        }
+        let Some(bundle) = word.strip_prefix('-') else {
+            continue;
+        };
+        // Options are read left to right, and one that takes a value ends
+        // the word: `-fsSLo FILE`, `-o/tmp/x`, `-fsSLO`.
+        for (at, c) in bundle.char_indices() {
+            if curl && c == 'O' {
+                remote_name = true;
+            } else if value_letters.contains(c) {
+                let attached = &bundle[at + c.len_utf8()..];
+                let value = if attached.is_empty() {
+                    i += 1;
+                    words.get(i - 1).cloned()
+                } else {
+                    Some(attached.to_string())
+                };
+                if c == file_letter {
+                    out.extend(value);
+                }
+                break;
+            }
+        }
     }
     if out.is_empty() && (!curl || remote_name) {
         out.extend(url_file(words, !curl));
@@ -134,7 +313,6 @@ pub fn fetch_outputs(words: &[String]) -> Vec<String> {
     out.retain(|f| f != "-");
     out
 }
-
 /// The file a download of the last URL on the line is saved as.
 fn url_file(words: &[String], index_fallback: bool) -> Option<String> {
     let url = words.iter().rev().find(|w| w.contains("://"))?;
@@ -180,6 +358,85 @@ mod tests {
     }
 
     #[test]
+    fn settings_and_wrapper_options_are_skipped_but_not_the_command() {
+        for (line, runs) in [
+            ("FOO=1 sh -s", "sh"),
+            ("env FOO=1 BAR=2 bash", "bash"),
+            ("sudo -n bash", "bash"),
+            ("sudo -S bash", "bash"),
+            ("sudo -u root -H bash", "bash"),
+            ("sudo -iu root bash", "bash"),
+            ("sudo -uroot bash", "bash"),
+            ("sudo --user root bash", "bash"),
+            ("sudo --user=root bash", "bash"),
+            ("sudo -- bash", "bash"),
+            ("timeout 60 bash", "bash"),
+            ("timeout -s KILL 60 bash", "bash"),
+            ("nice -n 10 bash", "bash"),
+            ("nice -10 bash", "bash"),
+            ("env -u HOME -i sh", "sh"),
+            ("nohup nice timeout 5 sh", "sh"),
+        ] {
+            let w = words(line);
+            assert_eq!(
+                unwrapped(&w).first().map(String::as_str),
+                Some(runs),
+                "{line}"
+            );
+        }
+        assert!(unwrapped(&words("FOO=1")).is_empty());
+        assert!(unwrapped(&words("sudo -n")).is_empty());
+    }
+
+    #[test]
+    fn only_the_first_operand_of_an_interpreter_is_its_script() {
+        let entry = |line: &str| {
+            let w = words(line);
+            format!("{:?}", super::entry(&w[0], &w[1..]))
+        };
+        let script = |s: &str| format!("Script({s:?})");
+        assert_eq!(entry("python3 analyze.py data.json"), script("analyze.py"));
+        assert_eq!(entry("bash -e /tmp/x"), script("/tmp/x"));
+        assert_eq!(entry("bash -o pipefail /tmp/x"), script("/tmp/x"));
+        assert_eq!(entry("python3 -W ignore a.py"), script("a.py"));
+        assert_eq!(
+            entry("python3 -O a.py"),
+            script("a.py"),
+            "-O is a flag here"
+        );
+        assert_eq!(entry("node -r ts-node/register app.js"), script("app.js"));
+        assert_eq!(entry("sh -- -x.sh"), script("-x.sh"));
+        // Code or a module instead of a script.
+        for line in [
+            "sh -c echo",
+            "bash -lc echo",
+            "python3 -m json.tool data.json",
+            "node -e x data.json",
+            "perl -pe s/a/b/ f",
+            "perl -lane x f",
+            "ruby -e x",
+            "php -r x",
+            "eval x",
+        ] {
+            assert_eq!(entry(line), "Inline", "{line}");
+        }
+        // Nothing to run: the program reads its code from its input.
+        for line in [
+            "sh",
+            "bash -s -- -y",
+            "bash -s x",
+            "bash -o pipefail",
+            "python3 -",
+            "python3 -u",
+            "sh --",
+        ] {
+            assert_eq!(entry(line), "Stdin", "{line}");
+        }
+        // `-e` is errexit to a shell, not code.
+        assert_eq!(entry("bash -e /tmp/x"), script("/tmp/x"));
+    }
+
+    #[test]
     fn command_flags() {
         for flag in ["-c", "-lc", "-ec", "-Command", "-command"] {
             assert!(is_command_flag(flag), "{flag}");
@@ -211,6 +468,22 @@ mod tests {
         // Without -o or -O curl prints to the terminal.
         assert!(fetch_outputs(&words("curl https://h/i.sh")).is_empty());
         assert!(fetch_outputs(&words("curl -o - https://h/i.sh")).is_empty());
+        // The file name may be attached, or `=` joined.
+        assert_eq!(
+            fetch_outputs(&words("curl -o/tmp/x https://h/a")),
+            ["/tmp/x"]
+        );
+        assert_eq!(
+            fetch_outputs(&words("curl -fsSLo/tmp/x https://h/a")),
+            ["/tmp/x"]
+        );
+        assert_eq!(
+            fetch_outputs(&words("curl --output=/tmp/x https://h/a")),
+            ["/tmp/x"]
+        );
+        // An option's value is not a file: `-m 5`, `-H -o`.
+        assert!(fetch_outputs(&words("curl -m 5 https://h/a")).is_empty());
+        assert!(fetch_outputs(&words("curl -H -o https://h/a")).is_empty());
     }
 
     #[test]
@@ -227,6 +500,18 @@ mod tests {
             ["i.sh"]
         );
         assert!(fetch_outputs(&words("wget -O - https://h/i.sh")).is_empty());
+        assert_eq!(
+            fetch_outputs(&words("wget -O/tmp/x https://h/a")),
+            ["/tmp/x"]
+        );
+        assert_eq!(
+            fetch_outputs(&words("wget --output-document=/tmp/x https://h/a")),
+            ["/tmp/x"]
+        );
+        assert_eq!(
+            fetch_outputs(&words("wget --output-document /tmp/x https://h/a")),
+            ["/tmp/x"]
+        );
     }
 }
 

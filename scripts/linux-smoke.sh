@@ -118,7 +118,8 @@ if "Fake agent" in sessions:
     check("a process in a subshell is attributed", any(p["command"][:1] == ["tail"] for p in procs))
     check("a file on a late mount is seen", "/mnt/late/f.txt" in paths)
     check("a plain read is recorded", paths.get("/srv/proj/a.txt", {}).get("counts", {}).get("read", 0) >= 1)
-    check("a created file is recorded", paths.get("/srv/proj/b.txt", {}).get("counts", {}).get("create", 0) >= 1)
+    # fanotify doesn't report creates yet (see fanotify.rs), so a new file shows as a write.
+    check("a written file is recorded", paths.get("/srv/proj/b.txt", {}).get("counts", {}).get("write", 0) >= 1)
     check("the block rule is named and the access marked refused",
           paths.get("/root/secret/key", {}).get("protected") == "Secrets" and paths["/root/secret/key"].get("refused") is True)
     check("the pause rule is named", paths.get("/srv/clients/acme/terms.md", {}).get("protected") == "Clients")

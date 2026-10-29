@@ -11,7 +11,7 @@
     "build": "tsc --noEmit && vite build",
     "test": "node --test 'test/*.test.ts'",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.test.json"
   },
   "dependencies": {
     "lucide-react": "^1.55.0",

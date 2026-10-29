@@ -1,0 +1,8 @@
+{
+  "covered": {
+    "action": "alert",
+    "rule": "Cloud credentials"
+  },
+  "is_dir": true,
+  "toml": "[[protect]]\nname = \".aws\"\npaths = [\"~/.aws/**\"]\naction = \"block\"\n"
+}

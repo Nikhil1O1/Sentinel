@@ -63,12 +63,23 @@ impl File {
     fn is_dir(&self) -> bool {
         self.stat.as_ref().is_some_and(|s| is_dir_mode(s.st_mode))
     }
+
+    /// The size from the stat taken when the event happened; none for a
+    /// directory, or when eslogger sent no stat.
+    fn size(&self) -> Option<u64> {
+        self.stat
+            .as_ref()
+            .filter(|s| !is_dir_mode(s.st_mode))
+            .and_then(|s| s.st_size)
+    }
 }
 
 #[derive(Deserialize)]
 struct Stat {
     #[serde(default)]
     st_mode: u32,
+    #[serde(default)]
+    st_size: Option<u64>,
 }
 
 /// Exactly one of these is present per message; unknown event types leave
@@ -204,7 +215,7 @@ pub(crate) fn parse_message(line: &str) -> Result<(Option<u64>, Vec<SensorEvent>
     let pid = msg.process.audit_token.pid;
     let ppid = msg.process.ppid;
     let executable = msg.process.executable.map(|f| f.path).unwrap_or_default();
-    let file = |kind, path: String, to_path, is_dir| SensorEvent::File {
+    let sized = |kind, path: String, to_path, is_dir, size| SensorEvent::File {
         ts,
         pid,
         ppid,
@@ -214,7 +225,11 @@ pub(crate) fn parse_message(line: &str) -> Result<(Option<u64>, Vec<SensorEvent>
         to_path,
         is_dir,
         refused: false,
+        size,
     };
+    let file = |kind, path: String, to_path, is_dir| sized(kind, path, to_path, is_dir, None);
+    // A read of a file whose size eslogger reported.
+    let read = |path: String, size: Option<u64>| sized(AccessKind::Read, path, None, false, size);
 
     let event = msg.event;
     let events = if let Some(open) = event.open {
@@ -225,7 +240,7 @@ pub(crate) fn parse_message(line: &str) -> Result<(Option<u64>, Vec<SensorEvent>
         } else {
             let mut out = Vec::new();
             if open.fflag & FREAD != 0 {
-                out.push(file(AccessKind::Read, open.file.path.clone(), None, false));
+                out.push(read(open.file.path.clone(), open.file.size()));
             }
             if open.fflag & FWRITE != 0 {
                 out.push(file(AccessKind::Write, open.file.path, None, false));
@@ -266,12 +281,14 @@ pub(crate) fn parse_message(line: &str) -> Result<(Option<u64>, Vec<SensorEvent>
         vec![file(AccessKind::Write, truncate.target.path, None, false)]
     } else if let Some(copy) = event.clone.or(event.copyfile) {
         // These copy a file without opening it, so count them as reading it.
-        vec![file(AccessKind::Read, copy.source.path, None, false)]
+        let size = copy.source.size();
+        vec![read(copy.source.path, size)]
     } else if let Some(link) = event.link {
         // A hard link reaches the same contents under a new name.
         let new = join(&link.target_dir.path, &link.target_filename);
+        let size = link.source.size();
         vec![
-            file(AccessKind::Read, link.source.path, None, false),
+            read(link.source.path, size),
             file(AccessKind::Create, new, None, false),
         ]
     } else if let Some(exchange) = event.exchangedata {
@@ -458,8 +475,77 @@ mod tests {
                 to_path: None,
                 is_dir: false,
                 refused: false,
+                size: None,
             }]
         );
+    }
+
+    fn sized_file_json(path: &str, mode: u32, size: u64) -> String {
+        format!(
+            r#"{{"path":"{path}","path_truncated":false,"stat":{{"st_mode":{mode},"st_size":{size}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_read_carries_the_size_but_a_write_does_not() {
+        let sizes = |fflag: i64, mode: u32| {
+            parse_line(&line(
+                10,
+                1,
+                "/bin/cat",
+                &format!(
+                    r#"{{"open":{{"fflag":{fflag},"file":{}}}}}"#,
+                    sized_file_json("/p/photo.jpg", mode, 4_096)
+                ),
+            ))
+            .unwrap()
+            .into_iter()
+            .map(|e| match e {
+                SensorEvent::File { kind, size, .. } => (kind, size),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(1, REG), [(AccessKind::Read, Some(4_096))]);
+        // Read-write: the size is from before the write, so only the read has it.
+        assert_eq!(
+            sizes(3, REG),
+            [(AccessKind::Read, Some(4_096)), (AccessKind::Write, None)]
+        );
+        // A line from an older eslogger without `st_size` still parses.
+        let plain = parse_line(&line(
+            10,
+            1,
+            "/bin/cat",
+            &format!(
+                r#"{{"open":{{"fflag":1,"file":{}}}}}"#,
+                file_json("/p/a", REG)
+            ),
+        ))
+        .unwrap();
+        assert!(matches!(plain[..], [SensorEvent::File { size: None, .. }]));
+    }
+
+    #[test]
+    fn a_copy_source_is_a_read_with_its_size() {
+        let events = parse_line(&line(
+            10,
+            1,
+            "/bin/cp",
+            &format!(
+                r#"{{"clone":{{"source":{}}}}}"#,
+                sized_file_json("/p/scan.pdf", REG, 90_000)
+            ),
+        ))
+        .unwrap();
+        assert!(matches!(
+            events[..],
+            [SensorEvent::File {
+                kind: AccessKind::Read,
+                size: Some(90_000),
+                ..
+            }]
+        ));
     }
 
     #[test]

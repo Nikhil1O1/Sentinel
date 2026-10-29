@@ -16,7 +16,7 @@ export function KindChip({ kind, count }: { kind: AccessKind; count?: number }) 
   const m = KIND_META[kind];
   const Icon = m.icon;
   return (
-    <span className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${m.text} ${m.bg}`} title={m.label} aria-label={count === undefined ? m.label : `${m.label}: ${count}`}>
+    <span className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${m.text} ${m.bg}`} title={m.label} role="img" aria-label={count === undefined ? m.label : `${m.label}: ${count}`}>
       <Icon className="size-3" strokeWidth={2.2} />
       {count !== undefined && <span className="tabular-nums">{count}</span>}
     </span>

@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use sentinel_core::journal::{self, Journal};
-use sentinel_core::{Config, Engine};
+use sentinel_core::{Config, Engine, Ledger};
 use sentinel_sensor::RunningProcess;
 
 use crate::hub::Hub;
@@ -197,9 +197,10 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
             }
-            restore(&mut engine, &journal_path)?;
+            let mut ledger = Ledger::new(engine.shared_config());
+            restore(&mut engine, &mut ledger, &journal_path)?;
             engine.close_restored();
-            run_server(Hub::new(engine, "journal", false), serve)
+            run_server(Hub::restored(engine, ledger, "journal", false), serve)
         }
         Cmd::Replay {
             capture,
@@ -329,9 +330,12 @@ fn load_config(args: &ConfigArgs, home: &str) -> anyhow::Result<Config> {
     Config::load(&path, home).with_context(|| format!("loading {}", path.display()))
 }
 
-fn restore(engine: &mut Engine, path: &Path) -> anyhow::Result<()> {
-    let skipped = journal::load(path, |e| engine.apply(&e))
-        .with_context(|| format!("reading {}", path.display()))?;
+fn restore(engine: &mut Engine, ledger: &mut Ledger, path: &Path) -> anyhow::Result<()> {
+    let skipped = journal::load(path, |e| {
+        engine.apply(&e);
+        ledger.apply(&e);
+    })
+    .with_context(|| format!("reading {}", path.display()))?;
     if skipped > 0 {
         eprintln!("sentinel: skipped {skipped} unreadable journal lines");
     }
@@ -364,7 +368,8 @@ fn watch(
         default_hook(info);
     }));
     let mut engine = Engine::new(config);
-    restore(&mut engine, &journal_path)?;
+    let mut ledger = Ledger::new(engine.shared_config());
+    restore(&mut engine, &mut ledger, &journal_path)?;
     let closed = engine.close_restored();
 
     let blocks = engine
@@ -382,7 +387,7 @@ fn watch(
         .with_context(|| format!("opening {}", journal_path.display()))?;
     let freeze = !no_freeze && cfg!(any(unix, windows));
     let gated = blocks && sentinel_sensor::GATE_SUPPORTED;
-    let hub = Hub::with_journal(engine, journal, frozen_path, freeze);
+    let hub = Hub::with_journal(engine, ledger, journal, frozen_path, freeze);
     hub.publish(&closed);
     // Only ask the OS to hold opens for us when a block rule needs it: every
     // open on the machine waits for the gate.

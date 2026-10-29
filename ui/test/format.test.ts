@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ago, basename, count, duration, n, tildify } from "../src/lib/format.ts";
+import { ago, basename, bytes, count, duration, n, tildify, time, when } from "../src/lib/format.ts";
 
 test("basename takes the last part of a path, with either slash", () => {
   assert.equal(basename("/Users/me/code/app.ts"), "app.ts");
@@ -62,4 +62,25 @@ test("count pairs a number with its noun, singular only for exactly one", () => 
   assert.equal(count(1, "process", "processes"), "1 process");
   assert.equal(count(3, "process", "processes"), "3 processes");
   assert.equal(count(1204, "file"), `${(1204).toLocaleString()} files`);
+});
+
+test("bytes reads like a file manager", () => {
+  assert.equal(bytes(0), "0 B");
+  assert.equal(bytes(512), "512 B");
+  assert.equal(bytes(1024), "1.0 KB");
+  assert.equal(bytes(1536), "1.5 KB");
+  assert.equal(bytes(10 * 1024), "10 KB");
+  assert.equal(bytes(5_400_000), "5.1 MB");
+  assert.equal(bytes(3 * 1024 ** 3), "3.0 GB");
+  assert.equal(bytes(2_000 * 1024 ** 4), "2.0 PB");
+});
+
+test("when gives the day only when it isn't today", () => {
+  const now = new Date(2026, 9, 26, 15, 0, 0).getTime();
+  const today = new Date(2026, 9, 26, 9, 5, 3).getTime();
+  assert.equal(when(today, now), time(today));
+  const earlier = new Date(2026, 9, 20, 9, 5, 3).getTime();
+  assert.equal(when(earlier, now), `${new Date(earlier).toLocaleDateString([], { month: "short", day: "numeric" })}, ${time(earlier)}`);
+  const lastYear = new Date(2025, 11, 31, 23, 59, 0).getTime();
+  assert.match(when(lastYear, now), /2025/);
 });

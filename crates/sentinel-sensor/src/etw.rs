@@ -308,6 +308,7 @@ fn on_file(st: &mut State, record: &EventRecord, parser: &Parser) -> Option<Sens
         to_path,
         is_dir,
         refused: false,
+        size: None,
     })
 }
 

@@ -1,8 +1,8 @@
 import { CirclePause, Globe, ListTree, Loader2, Play, Skull, Terminal } from "lucide-react";
-import { useEffect, useState } from "react";
-import { api, type PathEntry, type SessionDetail, type Status } from "../lib/api";
+import { useEffect, useMemo, useState } from "react";
+import { api, failureReason, type PathEntry, type SessionDetail, type Status } from "../lib/api";
 import { count, duration, n, tildify, time } from "../lib/format";
-import { sessionHash } from "../lib/route";
+import { sessionHash, shownTab } from "../lib/route";
 import { isConnection } from "../lib/tree";
 import { AgentBadge } from "../components/AgentBadge";
 import { Feed } from "../components/Feed";
@@ -13,11 +13,11 @@ import type { SessionTab } from "../components/Sidebar";
 /** `tab` comes from the address, so a reload or the back button keeps it. `onChanged` runs after a resume or kill, so the page shows the outcome without waiting for the live stream. */
 export function SessionView({ detail, tab, home, status, offline, now, onChanged }: { detail: SessionDetail; tab: SessionTab; home: string | null; status: Status | null; offline: boolean; now: number; onChanged: () => void }) {
   const s = detail.summary;
-  // Connections are `host:port`, not places in the folder map.
-  const files = detail.paths.filter((p) => !isConnection(p));
-  const connections = detail.paths.filter(isConnection);
-  // A session that only made connections has nothing to show in the folder map.
-  const shown = tab === "map" && files.length === 0 && connections.length > 0 ? "network" : tab;
+  // Connections are `host:port`, not places in the folder map. Kept as they
+  // are while the data is: the folder map rebuilds its tree when they change.
+  const files = useMemo(() => detail.paths.filter((p) => !isConnection(p)), [detail.paths]);
+  const connections = useMemo(() => detail.paths.filter(isConnection), [detail.paths]);
+  const shown = shownTab(tab, files.length > 0, connections.length > 0);
   const tabs: { id: SessionTab; icon: React.ReactNode; label: string }[] = [
     { id: "map", icon: <ListTree className="size-4" aria-hidden="true" />, label: "Folder map" },
     ...(connections.length > 0 ? [{ id: "network" as const, icon: <Globe className="size-4" aria-hidden="true" />, label: `Network (${n(connections.length)})` }] : []),
@@ -82,13 +82,7 @@ export function SessionView({ detail, tab, home, status, offline, now, onChanged
             ))}
           </div>
           <div role="tabpanel" id="tabpanel" aria-labelledby={`tab-${shown}`} className="flex min-h-0 flex-1 flex-col">
-            {shown === "map" || (shown === "network" && connections.length === 0) ? (
-              <FolderMap paths={files} home={home} />
-            ) : shown === "network" ? (
-              <Network entries={connections} />
-            ) : (
-              <Processes detail={detail} />
-            )}
+            {shown === "map" ? <FolderMap paths={files} home={home} /> : shown === "network" ? <Network entries={connections} /> : <Processes detail={detail} />}
           </div>
         </section>
         <aside className="hidden w-[380px] shrink-0 flex-col border-l border-zinc-200 lg:flex dark:border-zinc-800">
@@ -127,8 +121,7 @@ function PausedBanner({ detail, home, freezes, offline, onChanged }: { detail: S
     try {
       await api.release(detail.summary.id, how, access.ts);
     } catch (e) {
-      const reason = String(e instanceof Error ? e.message : e);
-      setError(`Couldn't ${how === "resume" ? "resume" : "stop"} the session: ${reason}. Check that Sentinel is still running, then try again.`);
+      setError(`Couldn't ${how === "resume" ? "resume" : "stop"} the session: ${failureReason(e)}`);
     } finally {
       setBusy(null);
       // Show the result, or the pause that replaced the one shown here.

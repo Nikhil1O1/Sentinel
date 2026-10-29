@@ -39,3 +39,23 @@ export function n(value: number | undefined): string {
 export function count(value: number, one: string, many = one + "s"): string {
   return `${n(value)} ${value === 1 ? one : many}`;
 }
+
+/** A size in bytes the way a file manager shows it: "512 B", "1.5 KB", "12 MB". */
+export function bytes(value: number): string {
+  if (value < 1024) return `${value} B`;
+  const units = ["KB", "MB", "GB", "TB", "PB"];
+  let v = value / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v).toLocaleString()} ${units[i]}`;
+}
+
+/** When something happened: the time if it was today, otherwise the day as well. */
+export function when(ts: number, now = Date.now()): string {
+  const d = new Date(ts);
+  if (d.toDateString() === new Date(now).toDateString()) return time(ts);
+  return `${d.toLocaleDateString([], { month: "short", day: "numeric", ...(d.getFullYear() === new Date(now).getFullYear() ? {} : { year: "numeric" }) })}, ${time(ts)}`;
+}

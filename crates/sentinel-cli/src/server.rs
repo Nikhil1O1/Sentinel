@@ -8,12 +8,14 @@
 //! or from a process Sentinel can't identify, so an agent can't approve
 //! itself; so is allowing or refusing a connection `sentinel run` is holding.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Path, Query, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -22,8 +24,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{Stream, StreamExt};
 use rust_embed::RustEmbed;
+use sentinel_core::category::Category;
+use sentinel_core::ledger::{Filter, Only, Shape};
 use sentinel_core::{PathStats, SessionSummary};
-use sentinel_model::{Access, ProcessInfo, SessionId};
+use sentinel_model::{Access, ProcessInfo, RuleAction, RuleHit, SessionId};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::wrappers::BroadcastStream;
@@ -52,7 +56,21 @@ pub struct AppState {
     shutdown: tokio::sync::watch::Receiver<bool>,
     /// The connections `sentinel run` is holding, if it is the one serving.
     held: Option<Arc<Held>>,
+    seen_cache: Arc<Mutex<SeenCache>>,
 }
+
+/// Answers to `/api/seen` for the ledger's current generation, so a page that
+/// refetches while nothing has changed costs no walk of the tree.
+#[derive(Default)]
+struct SeenCache {
+    generation: u64,
+    answers: HashMap<String, Bytes>,
+}
+
+/// Distinct questions kept per generation.
+const SEEN_CACHE_ENTRIES: usize = 16;
+/// Matches a search returns at most.
+const SEARCH_CAP: usize = 200;
 
 impl AppState {
     pub fn new(hub: Arc<Hub>, port: u16, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
@@ -63,6 +81,7 @@ impl AppState {
             login: Arc::new(Mutex::new(None)),
             shutdown,
             held: None,
+            seen_cache: Arc::new(Mutex::new(SeenCache::default())),
         }
     }
 
@@ -88,6 +107,9 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/resume", post(resume))
         .route("/sessions/{id}/kill", post(kill))
         .route("/alerts", get(alerts))
+        .route("/seen", get(seen))
+        .route("/seen/search", get(seen_search))
+        .route("/seen/rule", get(seen_rule))
         .route("/connections", get(connections))
         .route("/connections/{id}/{verdict}", post(answer_connection))
         .route("/rules", get(rules))
@@ -304,6 +326,168 @@ async fn session(State(state): State<AppState>, Path(id): Path<SessionId>) -> Re
         }
     };
     Json(detail).into_response()
+}
+
+/// The questions the "What AI has seen" page asks; which of them a request
+/// uses depends on the endpoint.
+#[derive(Deserialize, Default)]
+struct SeenQuery {
+    path: Option<String>,
+    /// "files" (default) or "bytes": what a block's area means.
+    size: Option<String>,
+    agent: Option<String>,
+    /// Only what was touched at or after this time (ms).
+    since: Option<i64>,
+    /// "all" (default), "read" or "changed".
+    only: Option<String>,
+    /// "1" for only what is outside the folder the session started in.
+    outside: Option<String>,
+    /// Comma-separated categories; empty means all.
+    category: Option<String>,
+    /// "map" (default): many levels. "tree": the folder's own children.
+    depth: Option<String>,
+    q: Option<String>,
+    limit: Option<usize>,
+    action: Option<String>,
+}
+
+impl SeenQuery {
+    fn filter(&self) -> Result<Filter, String> {
+        let only = match self.only.as_deref() {
+            None | Some("") | Some("all") => Only::All,
+            Some("read") => Only::Read,
+            Some("changed") => Only::Changed,
+            Some(other) => return Err(format!("only must be all, read or changed, not {other:?}")),
+        };
+        let by_bytes = match self.size.as_deref() {
+            None | Some("") | Some("files") => false,
+            Some("bytes") => true,
+            Some(other) => return Err(format!("size must be files or bytes, not {other:?}")),
+        };
+        let categories = self
+            .category
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .filter(|c| !c.is_empty())
+            .map(|c| Category::parse(c).ok_or_else(|| format!("unknown category {c:?}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Filter {
+            agent: self.agent.clone().filter(|a| !a.is_empty()),
+            since: self.since,
+            only,
+            outside: self.outside.as_deref() == Some("1"),
+            categories,
+            by_bytes,
+        })
+    }
+
+    fn shape(&self) -> Result<Shape, String> {
+        match self.depth.as_deref() {
+            None | Some("") | Some("map") => Ok(Shape::Map),
+            Some("tree") => Ok(Shape::Tree),
+            Some(other) => Err(format!("depth must be map or tree, not {other:?}")),
+        }
+    }
+}
+
+fn bad_request(message: String) -> Response {
+    (StatusCode::BAD_REQUEST, message).into_response()
+}
+
+fn json_bytes(body: Bytes) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// Everything AI tools touched under `path` (the home folder by default),
+/// across all sessions.
+async fn seen(
+    State(state): State<AppState>,
+    RawQuery(raw): RawQuery,
+    Query(q): Query<SeenQuery>,
+) -> Response {
+    let (filter, shape) = match (q.filter(), q.shape()) {
+        (Ok(f), Ok(s)) => (f, s),
+        (Err(e), _) | (_, Err(e)) => return bad_request(e),
+    };
+    let key = raw.unwrap_or_default();
+    // Walk under the ledger's lock, serialize after releasing it.
+    let (generation, view) = {
+        let ledger = state.hub.ledger();
+        let generation = ledger.generation();
+        {
+            let cache = state.seen_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.generation == generation {
+                if let Some(hit) = cache.answers.get(&key) {
+                    return json_bytes(hit.clone());
+                }
+            }
+        }
+        let path = q.path.clone().unwrap_or_else(|| ledger.home().to_string());
+        match ledger.view(&path, &filter, shape) {
+            Some(view) => (generation, view),
+            None => return StatusCode::NOT_FOUND.into_response(),
+        }
+    };
+    let body = Bytes::from(serde_json::to_vec(&view).unwrap_or_default());
+    {
+        let mut cache = state.seen_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.generation != generation || cache.answers.len() >= SEEN_CACHE_ENTRIES {
+            cache.answers.clear();
+            cache.generation = generation;
+        }
+        cache.answers.insert(key, body.clone());
+    }
+    json_bytes(body)
+}
+
+async fn seen_search(State(state): State<AppState>, Query(q): Query<SeenQuery>) -> Response {
+    let filter = match q.filter() {
+        Ok(f) => f,
+        Err(e) => return bad_request(e),
+    };
+    let limit = q.limit.unwrap_or(50).min(SEARCH_CAP);
+    let hits = state
+        .hub
+        .ledger()
+        .search(q.q.as_deref().unwrap_or(""), &filter, limit);
+    Json(hits).into_response()
+}
+
+#[derive(Serialize)]
+struct RuleSnippet {
+    /// A `[[protect]]` entry to paste into the config file.
+    toml: String,
+    /// The rule that covers the path already, if any.
+    covered: Option<RuleHit>,
+    is_dir: bool,
+}
+
+/// A rule that would protect `path`. The page never changes the config itself.
+async fn seen_rule(State(state): State<AppState>, Query(q): Query<SeenQuery>) -> Response {
+    let Some(path) = q.path.as_deref().filter(|p| !p.is_empty()) else {
+        return bad_request("path is required".into());
+    };
+    let action = match q.action.as_deref() {
+        None | Some("") | Some("alert") => RuleAction::Alert,
+        Some("pause") => RuleAction::Pause,
+        Some("block") => RuleAction::Block,
+        Some(other) => {
+            return bad_request(format!(
+                "action must be alert, pause or block, not {other:?}"
+            ))
+        }
+    };
+    let ledger = state.hub.ledger();
+    let Some(is_dir) = ledger.is_dir(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(RuleSnippet {
+        toml: sentinel_core::config::protect_snippet(path, is_dir, action, ledger.home()),
+        covered: ledger.config().protected(path),
+        is_dir,
+    })
+    .into_response()
 }
 
 async fn alerts(State(state): State<AppState>) -> impl IntoResponse {
@@ -633,6 +817,7 @@ mod tests {
             to_path: None,
             is_dir: false,
             refused: false,
+            size: None,
         };
         hub.handle(&touch(now + 1, "/clients/a"));
         let id = hub.engine().sessions().next().unwrap().info.id;
@@ -687,7 +872,7 @@ mod tests {
             }
         };
         assert!(list(app.clone()).await.is_empty());
-        let (id, _wait) = held.add("evil.example:443", uuid::Uuid::nil());
+        let (id, _wait, _) = held.add("evil.example", "evil.example:443", uuid::Uuid::nil());
         let rows = list(app.clone()).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["target"], "evil.example:443");
@@ -734,7 +919,7 @@ mod tests {
         // Freezing is off, as in `sentinel run`: the check still applies.
         let state = AppState::new(Hub::new(engine, "run", false), port, rx).with_held(held.clone());
         tokio::spawn(serve(listener, state.clone()));
-        let (id, mut wait) = held.add("evil.example:443", uuid::Uuid::nil());
+        let (id, mut wait, _) = held.add("evil.example", "evil.example:443", uuid::Uuid::nil());
         let url = format!("http://127.0.0.1:{port}/api/connections/{id}/allow");
         let curl = format!(
             "curl -s -o /dev/null -w '%{{http_code}}' -X POST -b '{COOKIE}={}' '{url}'",
@@ -863,6 +1048,7 @@ mod tests {
                 to_path: None,
                 is_dir: false,
                 refused: false,
+                size: None,
             });
         }
         let res = app
@@ -916,6 +1102,7 @@ mod tests {
             to_path: None,
             is_dir: false,
             refused: false,
+            size: None,
         });
         let id = state.hub.engine().sessions().next().unwrap().info.id;
         id
@@ -951,6 +1138,132 @@ mod tests {
             json(&app, &state, "/api/sessions/not-an-id").await.0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn seen_lists_what_every_session_touched() {
+        let (app, state) = app();
+        session_with_alert(&state);
+        state.hub.sync_ledger();
+
+        // No path given: the home folder.
+        let (code, body) = json(&app, &state, "/api/seen").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["path"], "/Users/me");
+        assert_eq!(body["node"]["files"], 1);
+        assert_eq!(body["node"]["hit"], 1);
+        assert_eq!(body["node"]["children"][0]["name"], ".aws");
+        assert_eq!(body["agents"][0], "Claude Code");
+
+        let uri = "/api/seen?path=/Users/me/.aws&depth=tree&category=secret&only=read";
+        let (_, body) = json(&app, &state, uri).await;
+        assert_eq!(body["node"]["children"][0]["name"], "credentials");
+        assert_eq!(body["node"]["categories"]["secret"]["files"], 1);
+        // Filtered away: nothing is left.
+        let (_, body) = json(&app, &state, "/api/seen?category=image").await;
+        assert_eq!(body["node"]["files"], 0);
+
+        assert_eq!(
+            json(&app, &state, "/api/seen?path=/nowhere").await.0,
+            StatusCode::NOT_FOUND
+        );
+        for bad in [
+            "only=sometimes",
+            "size=pounds",
+            "depth=deep",
+            "category=nonsense",
+            "since=yesterday",
+        ] {
+            let (code, _) = json(&app, &state, &format!("/api/seen?{bad}")).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn seen_answers_are_kept_until_something_new_is_recorded() {
+        let (app, state) = app();
+        session_with_alert(&state);
+        state.hub.sync_ledger();
+        let (_, first) = json(&app, &state, "/api/seen").await;
+        let generation = first["generation"].as_u64().unwrap();
+        // Same question, nothing new: the same answer, from the cache.
+        let (_, again) = json(&app, &state, "/api/seen").await;
+        assert_eq!(again, first);
+        assert_eq!(state.seen_cache.lock().unwrap().answers.len(), 1);
+
+        use sentinel_model::AccessKind;
+        use sentinel_sensor::SensorEvent;
+        state.hub.handle(&SensorEvent::File {
+            ts: 3_000,
+            pid: 100,
+            ppid: 1,
+            executable: String::new(),
+            kind: AccessKind::Read,
+            path: "/Users/me/Pictures/a.jpg".into(),
+            to_path: None,
+            is_dir: false,
+            refused: false,
+            size: Some(1_000),
+        });
+        state.hub.sync_ledger();
+        let (_, fresh) = json(&app, &state, "/api/seen").await;
+        assert!(fresh["generation"].as_u64().unwrap() > generation);
+        assert_eq!(fresh["node"]["files"], 2);
+        assert_eq!(fresh["node"]["bytes"], 1_000);
+    }
+
+    #[tokio::test]
+    async fn seen_search_and_rule_snippets() {
+        let (app, state) = app();
+        session_with_alert(&state);
+        state.hub.sync_ledger();
+
+        let (code, hits) = json(&app, &state, "/api/seen/search?q=CRED").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(hits[0]["path"], "/Users/me/.aws/credentials");
+        let (_, none) = json(&app, &state, "/api/seen/search?q=zzz").await;
+        assert_eq!(none.as_array().unwrap().len(), 0);
+
+        let (code, rule) = json(
+            &app,
+            &state,
+            "/api/seen/rule?path=/Users/me/.aws&action=pause",
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(rule["is_dir"], true);
+        assert_eq!(rule["covered"]["rule"], "Cloud credentials");
+        let toml = rule["toml"].as_str().unwrap();
+        assert!(toml.contains("paths = [\"~/.aws/**\"]"), "{toml}");
+        assert!(toml.contains("action = \"pause\""), "{toml}");
+
+        for (uri, want) in [
+            ("/api/seen/rule", StatusCode::BAD_REQUEST),
+            (
+                "/api/seen/rule?path=/Users/me/.aws&action=maybe",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("/api/seen/rule?path=/nowhere", StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(json(&app, &state, uri).await.0, want, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn seen_needs_the_cookie() {
+        let (app, _) = app();
+        for uri in [
+            "/api/seen",
+            "/api/seen/search?q=a",
+            "/api/seen/rule?path=/a",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(get(uri, "127.0.0.1:7878", None))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
     }
 
     #[tokio::test]
@@ -1094,6 +1407,7 @@ mod tests {
                 to_path: None,
                 is_dir: false,
                 refused,
+                size: None,
             }
         }
 
@@ -1169,7 +1483,7 @@ mod tests {
                 hub.handle(&e);
             }
             hub.connection(100, "api.example.com:443", None);
-            held.add("held.example.com:443", id);
+            held.add("held.example.com", "held.example.com:443", id);
 
             let mut ids = HashMap::new();
             let cookie = state.secret.clone();
@@ -1203,6 +1517,62 @@ mod tests {
             check(
                 "connections",
                 fetch("/api/connections".into()).await,
+                &mut ids,
+            );
+
+            // What the explorer shows: a sized read outside the session's
+            // project, and an editor's save (a temp file renamed over the target).
+            let sized = |ts, kind, path: &str, to: Option<&str>, size| SensorEvent::File {
+                ts,
+                pid: 100,
+                ppid: 1,
+                executable: String::new(),
+                kind,
+                path: path.into(),
+                to_path: to.map(String::from),
+                is_dir: false,
+                refused: false,
+                size,
+            };
+            for e in [
+                sized(
+                    5_000,
+                    AccessKind::Read,
+                    "/Users/me/Pictures/a.jpg",
+                    None,
+                    Some(4_096),
+                ),
+                sized(
+                    5_100,
+                    AccessKind::Create,
+                    "/Users/me/code/.app.tmp",
+                    None,
+                    None,
+                ),
+                sized(
+                    5_200,
+                    AccessKind::Rename,
+                    "/Users/me/code/.app.tmp",
+                    Some("/Users/me/code/app.ts"),
+                    None,
+                ),
+            ] {
+                hub.handle(&e);
+            }
+            hub.sync_ledger();
+            check(
+                "seen",
+                fetch("/api/seen?path=/Users/me".into()).await,
+                &mut ids,
+            );
+            check(
+                "seen-search",
+                fetch("/api/seen/search?q=a.jpg".into()).await,
+                &mut ids,
+            );
+            check(
+                "seen-rule",
+                fetch("/api/seen/rule?path=/Users/me/.aws&action=block".into()).await,
                 &mut ids,
             );
 
@@ -1242,7 +1612,15 @@ mod tests {
                 .iter()
                 .map(|a| serde_json::to_value(a).unwrap())
                 .collect();
-            let enums = json!({"access_kinds": kinds, "rule_actions": actions});
+            let categories: Vec<_> = sentinel_core::category::Category::ALL
+                .iter()
+                .map(|c| c.as_str())
+                .collect();
+            let enums = json!({
+                "access_kinds": kinds,
+                "rule_actions": actions,
+                "categories": categories,
+            });
             check("enums", enums, &mut ids);
         }
     }

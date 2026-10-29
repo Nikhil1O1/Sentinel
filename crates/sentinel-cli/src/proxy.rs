@@ -5,16 +5,16 @@
 //! the user allows or refuses them.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use sentinel_core::network::{Decision, HostPolicy};
+use sentinel_core::network::{normalize, Decision, HostPolicy};
 use sentinel_model::{now_ms, SessionId};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 /// How long a held connection waits for an answer before it is refused.
@@ -37,10 +37,14 @@ pub struct HeldInfo {
 
 struct Pending {
     info: HeldInfo,
-    answer: oneshot::Sender<bool>,
+    /// The host, as the policy compares it: connections to it share this entry.
+    host: String,
+    /// One per connection waiting on the answer.
+    waiters: Vec<oneshot::Sender<bool>>,
 }
 
-/// The connections currently held, and the way to answer them.
+/// The connections currently held, and the way to answer them. All the
+/// connections waiting on one host are one entry: one question, one answer.
 #[derive(Default)]
 pub struct Held {
     next: AtomicU64,
@@ -48,29 +52,65 @@ pub struct Held {
 }
 
 impl Held {
-    pub fn add(&self, target: &str, session_id: SessionId) -> (u64, oneshot::Receiver<bool>) {
-        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+    /// Hold a connection to `host` (`target` is `host:port`). Gives the
+    /// entry's id, the way to hear the answer, and whether the entry is new:
+    /// if not, another connection to the host is already waiting and this
+    /// one waits on the same answer.
+    pub fn add(
+        &self,
+        host: &str,
+        target: &str,
+        session_id: SessionId,
+    ) -> (u64, oneshot::Receiver<bool>, bool) {
+        let host = normalize(host);
         let (answer, wait) = oneshot::channel();
+        let mut pending = self.lock();
+        if let Some(entry) = pending.values_mut().find(|p| p.host == host) {
+            entry.waiters.push(answer);
+            return (entry.info.id, wait, false);
+        }
+        let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let info = HeldInfo {
             id,
             target: target.to_string(),
             session_id,
             since: now_ms(),
         };
-        self.lock().insert(id, Pending { info, answer });
-        (id, wait)
+        let waiters = vec![answer];
+        pending.insert(
+            id,
+            Pending {
+                info,
+                host,
+                waiters,
+            },
+        );
+        (id, wait, true)
     }
 
-    pub fn forget(&self, id: u64) {
-        self.lock().remove(&id);
-    }
-
-    /// Answer a held connection. False if it is no longer waiting.
-    pub fn resolve(&self, id: u64, allow: bool) -> bool {
-        match self.lock().remove(&id) {
-            Some(pending) => pending.answer.send(allow).is_ok(),
-            None => false,
+    /// A connection has stopped waiting (answered, timed out or hung up).
+    /// The entry goes once no connection is left on it.
+    pub fn leave(&self, id: u64) {
+        let mut pending = self.lock();
+        if let Some(entry) = pending.get_mut(&id) {
+            entry.waiters.retain(|w| !w.is_closed());
+            if entry.waiters.is_empty() {
+                pending.remove(&id);
+            }
         }
+    }
+
+    /// Answer a held connection, and every other waiting on its host. False
+    /// if nothing is waiting on it any more.
+    pub fn resolve(&self, id: u64, allow: bool) -> bool {
+        let Some(entry) = self.lock().remove(&id) else {
+            return false;
+        };
+        let mut heard = false;
+        for waiter in entry.waiters {
+            heard |= waiter.send(allow).is_ok();
+        }
+        heard
     }
 
     /// The connections waiting, oldest first.
@@ -149,6 +189,9 @@ impl Proxy {
             Err(why) => return respond(&mut client, 400, "Bad Request", why).await,
         };
         let target = target_string(&request.host, request.port);
+        if names_this_machine(&request.host) {
+            return respond(&mut client, 403, "Forbidden", LOCAL_REFUSAL).await;
+        }
 
         let decision = self.policy().decide(&request.host);
         match decision {
@@ -156,19 +199,21 @@ impl Proxy {
                 return respond(&mut client, 403, "Forbidden", "refused by Sentinel").await;
             }
             Decision::Hold => {
-                let (id, wait) = self.held.add(&target, self.session_id);
-                (self.report)(&target, true);
-                let answer = tokio::time::timeout(self.hold_timeout, wait).await;
-                self.held.forget(id);
+                let (id, wait, first) = self.held.add(&request.host, &target, self.session_id);
+                if first {
+                    (self.report)(&target, true);
+                }
+                let answer = self.wait_for_answer(&client, wait).await;
+                self.held.leave(id);
                 match answer {
-                    Ok(Ok(true)) => {
+                    Answer::Allowed => {
                         self.policy().note_used(&request.host);
                     }
-                    Ok(Ok(false)) => {
+                    Answer::Refused => {
                         self.policy().note_refused(&request.host);
                         return respond(&mut client, 403, "Forbidden", "refused by Sentinel").await;
                     }
-                    _ => {
+                    Answer::TimedOut => {
                         return respond(
                             &mut client,
                             403,
@@ -177,6 +222,7 @@ impl Proxy {
                         )
                         .await;
                     }
+                    Answer::Gone => return Ok(()),
                 }
             }
             Decision::Pass => {
@@ -187,13 +233,31 @@ impl Proxy {
         }
 
         let dial = async {
-            match self.dial {
-                Some(addr) => TcpStream::connect(addr).await,
-                None => TcpStream::connect((request.host.as_str(), request.port)).await,
+            let addrs: Vec<SocketAddr> = match self.dial {
+                Some(addr) => vec![addr],
+                None => {
+                    let found: Vec<_> = lookup_host((request.host.as_str(), request.port))
+                        .await?
+                        .collect();
+                    // Whatever the name stood for, this machine isn't reached from here.
+                    if found.iter().any(|a| is_local(a.ip())) {
+                        return Ok(None);
+                    }
+                    found
+                }
+            };
+            let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
+            for addr in addrs {
+                match TcpStream::connect(addr).await {
+                    Ok(stream) => return Ok(Some(stream)),
+                    Err(e) => last = e,
+                }
             }
+            Err(last)
         };
         let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, dial).await {
-            Ok(Ok(stream)) => stream,
+            Ok(Ok(Some(stream))) => stream,
+            Ok(Ok(None)) => return respond(&mut client, 403, "Forbidden", LOCAL_REFUSAL).await,
             _ => return respond(&mut client, 502, "Bad Gateway", "couldn't connect").await,
         };
         match &request.kind {
@@ -208,6 +272,62 @@ impl Proxy {
         tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
         Ok(())
     }
+}
+
+/// What the proxy says to a request for this machine.
+const LOCAL_REFUSAL: &str =
+    "this machine isn't reached through Sentinel's proxy; connect to it directly";
+
+/// How a held connection ended.
+enum Answer {
+    Allowed,
+    Refused,
+    TimedOut,
+    /// The client hung up while it waited.
+    Gone,
+}
+
+impl Proxy {
+    /// Wait for the user's answer, the timeout, or the client leaving.
+    async fn wait_for_answer(
+        &self,
+        client: &TcpStream,
+        mut wait: oneshot::Receiver<bool>,
+    ) -> Answer {
+        tokio::select! {
+            answer = &mut wait => match answer {
+                Ok(true) => Answer::Allowed,
+                Ok(false) => Answer::Refused,
+                Err(_) => Answer::TimedOut,
+            },
+            () = tokio::time::sleep(self.hold_timeout) => Answer::TimedOut,
+            () = client_left(client) => Answer::Gone,
+        }
+    }
+}
+
+/// Completes once the client has closed its end. Bytes it sent ahead of the
+/// answer are left for the tunnel to read.
+async fn client_left(client: &TcpStream) {
+    match client.peek(&mut [0u8; 1]).await {
+        Ok(0) | Err(_) => {}
+        Ok(_) => std::future::pending().await,
+    }
+}
+
+/// An address of this machine itself.
+fn is_local(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback() || ip.is_unspecified()
+}
+
+/// Does the name say it is this machine: `localhost`, anything under it, or
+/// a loopback address?
+fn names_this_machine(host: &str) -> bool {
+    let host = normalize(host);
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host.parse::<IpAddr>().is_ok_and(is_local)
 }
 
 async fn respond(client: &mut TcpStream, code: u16, text: &str, body: &str) -> std::io::Result<()> {
@@ -451,15 +571,55 @@ mod tests {
     #[test]
     fn held_connections_are_listed_and_answered_once() {
         let held = Held::default();
-        let (a, mut wait_a) = held.add("a.example:443", session());
-        let (b, _wait_b) = held.add("b.example:443", session());
+        let (a, mut wait_a, first) = held.add("a.example", "a.example:443", session());
+        assert!(first);
+        let (b, _wait_b, _) = held.add("b.example", "b.example:443", session());
         assert_eq!(held.list().iter().map(|h| h.id).collect::<Vec<_>>(), [a, b]);
         assert!(held.resolve(a, true));
         assert_eq!(wait_a.try_recv(), Ok(true));
         assert!(!held.resolve(a, true), "already answered");
         assert!(!held.resolve(999, true));
-        held.forget(b);
+        held.leave(b);
+        assert!(!held.list().is_empty(), "its connection is still there");
+        drop(_wait_b);
+        held.leave(b);
         assert!(held.list().is_empty());
+    }
+
+    #[test]
+    fn connections_to_a_host_share_an_entry_whatever_the_spelling_or_port() {
+        let held = Held::default();
+        let (a, mut one, first) = held.add("Mirror.example.", "Mirror.example.:443", session());
+        let (b, mut two, again) = held.add("mirror.example", "mirror.example:80", session());
+        assert!(first && !again);
+        assert_eq!(a, b);
+        assert_eq!(held.list().len(), 1);
+        assert_eq!(
+            held.list()[0].target,
+            "Mirror.example.:443",
+            "the first one's"
+        );
+        assert!(held.resolve(a, false));
+        assert_eq!((one.try_recv(), two.try_recv()), (Ok(false), Ok(false)));
+        // Answered: the next connection is a new question.
+        assert!(
+            held.add("mirror.example", "mirror.example:443", session())
+                .2
+        );
+    }
+
+    #[test]
+    fn an_entry_goes_when_the_last_connection_on_it_leaves() {
+        let held = Held::default();
+        let (id, one, _) = held.add("h.example", "h.example:443", session());
+        let (_, two, _) = held.add("h.example", "h.example:443", session());
+        drop(one);
+        held.leave(id);
+        assert_eq!(held.list().len(), 1, "one connection is still waiting");
+        drop(two);
+        held.leave(id);
+        assert!(held.list().is_empty());
+        assert!(!held.resolve(id, true));
     }
 
     /// A server that answers every connection with what it was sent.
@@ -489,6 +649,15 @@ mod tests {
         upstream: SocketAddr,
         hold: Duration,
     ) -> (SocketAddr, Arc<Held>, Seen) {
+        start_with(policy, Some(upstream), hold).await
+    }
+
+    /// [`start`], connecting to whatever the request names when `dial` is `None`.
+    async fn start_with(
+        policy: HostPolicy,
+        dial: Option<SocketAddr>,
+        hold: Duration,
+    ) -> (SocketAddr, Arc<Held>, Seen) {
         let held = Arc::new(Held::default());
         let seen: Seen = Arc::default();
         let log = Arc::clone(&seen);
@@ -497,7 +666,7 @@ mod tests {
         });
         let mut proxy = Proxy::new(policy, Arc::clone(&held), session(), report);
         let inner = Arc::get_mut(&mut proxy).unwrap();
-        inner.dial = Some(upstream);
+        inner.dial = dial;
         inner.hold_timeout = hold;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -595,6 +764,110 @@ mod tests {
         );
     }
 
+    /// Wait until `n` connections are held, then a moment longer, so one
+    /// that is on its way to being held can show up.
+    async fn settled(held: &Held, n: usize) -> Vec<HeldInfo> {
+        for _ in 0..200 {
+            if held.list().len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        held.list()
+    }
+
+    /// A package manager opens several connections to one host at once.
+    #[tokio::test]
+    async fn connections_to_one_unknown_host_share_one_question_and_one_answer() {
+        let upstream = echo_server().await;
+        let (proxy, held, seen) = start(HostPolicy::new(&[], true), upstream, HOLD_TIMEOUT).await;
+        let clients: Vec<_> = (0..3)
+            .map(|_| {
+                tokio::spawn(async move {
+                    ask(proxy, "CONNECT mirror.example:443 HTTP/1.1\r\n\r\n").await
+                })
+            })
+            .collect();
+        let waiting = settled(&held, 3).await;
+        assert_eq!(waiting.len(), 1, "one question for the host: {waiting:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "reported once");
+        assert!(held.resolve(waiting[0].id, true));
+        for client in clients {
+            let answer = tokio::time::timeout(Duration::from_secs(5), client).await;
+            let (_s, line) = answer.expect("answered along with the others").unwrap();
+            assert_eq!(line, "HTTP/1.1 200 Connection Established");
+        }
+        assert!(held.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_reaches_every_connection_waiting_on_the_host() {
+        let upstream = echo_server().await;
+        let (proxy, held, _) = start(HostPolicy::new(&[], true), upstream, HOLD_TIMEOUT).await;
+        let clients: Vec<_> = (0..2)
+            .map(|_| {
+                tokio::spawn(async move {
+                    ask(proxy, "CONNECT mirror.example:443 HTTP/1.1\r\n\r\n").await
+                })
+            })
+            .collect();
+        let waiting = settled(&held, 2).await;
+        assert!(held.resolve(waiting[0].id, false));
+        for client in clients {
+            let answer = tokio::time::timeout(Duration::from_secs(5), client).await;
+            assert_eq!(
+                answer.expect("refused along with the others").unwrap().1,
+                "HTTP/1.1 403 Forbidden"
+            );
+        }
+    }
+
+    /// Nobody is left to answer for: the question goes away with the client.
+    #[tokio::test]
+    async fn a_connection_that_gives_up_stops_being_held() {
+        let upstream = echo_server().await;
+        let (proxy, held, _) = start(HostPolicy::new(&[], true), upstream, HOLD_TIMEOUT).await;
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(b"CONNECT mirror.example:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        first_held(&held).await;
+        drop(client);
+        for _ in 0..100 {
+            if held.list().is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("still held after the client left: {:?}", held.list());
+    }
+
+    /// One of two waiting clients leaving doesn't cancel the other's question.
+    #[tokio::test]
+    async fn the_question_stays_while_anyone_is_still_waiting() {
+        let upstream = echo_server().await;
+        let (proxy, held, _) = start(HostPolicy::new(&[], true), upstream, HOLD_TIMEOUT).await;
+        let request = b"CONNECT mirror.example:443 HTTP/1.1\r\n\r\n";
+        let mut leaves = TcpStream::connect(proxy).await.unwrap();
+        leaves.write_all(request).await.unwrap();
+        first_held(&held).await;
+        let stays =
+            tokio::spawn(
+                async move { ask(proxy, "CONNECT mirror.example:443 HTTP/1.1\r\n\r\n").await },
+            );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(leaves);
+        let waiting = settled(&held, 1).await;
+        assert_eq!(waiting.len(), 1, "the other client still waits");
+        assert!(held.resolve(waiting[0].id, true));
+        assert_eq!(
+            stays.await.unwrap().1,
+            "HTTP/1.1 200 Connection Established"
+        );
+    }
+
     #[tokio::test]
     async fn a_refused_host_is_refused_again_without_asking() {
         let upstream = echo_server().await;
@@ -654,6 +927,39 @@ mod tests {
             *seen.lock().unwrap(),
             [("known.example:80".to_string(), false)]
         );
+    }
+
+    /// The agent reaches this machine directly; through the proxy it would
+    /// reach what the sandbox keeps from it (the Sentinel page).
+    #[tokio::test]
+    async fn this_machine_is_not_reached_through_the_proxy() {
+        let upstream = echo_server().await;
+        let (proxy, held, seen) = start(HostPolicy::new(&[], true), upstream, HOLD_TIMEOUT).await;
+        for target in [
+            "127.0.0.1:7879",
+            "localhost:7879",
+            "[::1]:7879",
+            "0.0.0.0:7879",
+            "page.localhost:7879",
+        ] {
+            let (_s, line) = ask(proxy, &format!("CONNECT {target} HTTP/1.1\r\n\r\n")).await;
+            assert_eq!(line, "HTTP/1.1 403 Forbidden", "{target}");
+        }
+        let (_s, line) = ask(proxy, "GET http://127.0.0.1:7879/ HTTP/1.1\r\n\r\n").await;
+        assert_eq!(line, "HTTP/1.1 403 Forbidden");
+        assert!(held.list().is_empty() && seen.lock().unwrap().is_empty());
+    }
+
+    /// A spelling the standard parser doesn't take for an address, but the
+    /// system's resolver does (`127.1` is 127.0.0.1).
+    #[tokio::test]
+    async fn a_name_that_resolves_to_this_machine_is_refused_too() {
+        let echo = echo_server().await;
+        let policy = HostPolicy::new(&[], false);
+        let (proxy, _, _) = start_with(policy, None, HOLD_TIMEOUT).await;
+        let target = format!("127.1:{}", echo.port());
+        let (_s, line) = ask(proxy, &format!("CONNECT {target} HTTP/1.1\r\n\r\n")).await;
+        assert_eq!(line, "HTTP/1.1 403 Forbidden");
     }
 
     #[tokio::test]

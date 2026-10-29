@@ -31,6 +31,21 @@ sentinel shims install        # make plain `claude`, `codex`, ... start that way
 
 Open the `http://127.0.0.1:7878/auth?token=…` link Sentinel prints.
 
+## What AI has seen
+
+The first page in the sidebar shows everything any AI tool has touched on this
+machine, across all sessions, as a folder tree beside a map of coloured blocks.
+Colour says what a file is (secrets, documents, photos, video, audio, mail,
+browser data, code); block size is the number of files, or the amount of data
+you switch to with **Bytes**. Filter by AI tool, time, read or changed, and
+"outside the project" (what an AI touched beyond the folder it was started in);
+click a kind in the legend to see only those files.
+
+Select a file or folder to see who touched it and when. **Make a rule** gives
+you a `[[protect]]` entry to paste into your config; the page never edits it.
+It reaches back as far as Sentinel's event log, and sizes are recorded from
+now on (macOS and Linux).
+
 ## Rules
 
 `~/.config/sentinel/config.toml` extends the built-in rules:
@@ -72,11 +87,18 @@ sentinel run --strict-network -- codex    # hold unknown hosts until you allow t
 ```
 
 - **Unknown hosts.** The agent's own services and package registries always
-  pass; `[network] allow` and `--allow-host` add more.
+  pass; `[network] allow` and `--allow-host` add more (bare host names such as
+  `example.com` or `*.example.com`; a URL or `host:port` is refused).
   With `--strict-network`, or `preset = "strict"`, any other host is **held**:
   the agent waits while the page Sentinel prints (not the watcher's) asks you to
-  allow or refuse it. A refusal lasts for the run. Unanswered, it is refused
-  after two minutes. A request from inside the agent can't answer for you.
+  allow or refuse it, once for all of its connections to that host. A refusal
+  lasts for the run. Unanswered, it is refused after two minutes. A request
+  from inside the agent can't answer for you.
+- **Only the proxy and name lookups.** Inside the sandbox the agent can reach
+  this machine's own TCP ports and nothing else on the network, and no unix
+  socket but the one names are looked up through, so a tmux or container
+  daemon outside the sandbox can't be asked to run things for it. The proxy
+  doesn't forward to this machine either.
 - **`block` rules are enforced before access.** Folders and files that a
   `block` rule covers whole (`~/.ssh/**`) can't be read or written inside the
   sandbox, which the macOS watcher can't do on its own. Patterns that only

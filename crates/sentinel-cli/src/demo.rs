@@ -20,6 +20,14 @@ pub fn config_file() -> ConfigFile {
     }
 }
 
+/// A believable size for a source or text file, from its name.
+fn made_up_size(path: &str) -> u64 {
+    let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    300 + hash % 24_000
+}
+
 struct Script {
     ts: i64,
     events: Vec<SensorEvent>,
@@ -51,6 +59,13 @@ impl Script {
     }
 
     fn file(&mut self, pid: i32, exe: &str, kind: AccessKind, path: &str) {
+        // Files that are read have a size, as on a real machine; the demo
+        // makes one up from the name so it is the same every run.
+        let size = (kind == AccessKind::Read).then(|| made_up_size(path));
+        self.sized(pid, exe, kind, path, size);
+    }
+
+    fn sized(&mut self, pid: i32, exe: &str, kind: AccessKind, path: &str, size: Option<u64>) {
         let ts = self.tick(2_500);
         self.events.push(SensorEvent::File {
             ts,
@@ -62,6 +77,7 @@ impl Script {
             to_path: None,
             is_dir: kind == AccessKind::List,
             refused: false,
+            size,
         });
     }
 
@@ -77,6 +93,7 @@ impl Script {
             to_path: Some(to.into()),
             is_dir: false,
             refused: false,
+            size: None,
         });
     }
 
@@ -117,6 +134,16 @@ pub fn events() -> Vec<SensorEvent> {
         Write,
         &format!("{docs}/content/guides/config.md"),
     );
+    // It also went through the photo library, well outside the project.
+    s.file(9100, agy, List, "/Users/demo/Pictures");
+    s.file(9100, agy, List, "/Users/demo/Pictures/Family");
+    for i in 1..=14 {
+        let photo = format!(
+            "/Users/demo/Pictures/Vacation 2025/IMG_{:04}.HEIC",
+            2_400 + i
+        );
+        s.sized(9100, agy, Read, &photo, Some(2_800_000 + i * 91_000));
+    }
     s.file(9100, agy, List, "/Users/demo/clients");
     s.file(9100, agy, List, "/Users/demo/clients/northwind");
 
@@ -170,6 +197,29 @@ pub fn events() -> Vec<SensorEvent> {
         &format!("{svc}/.pytest_cache/v/cache/lastfailed"),
     );
     s.exit(9201);
+    // Looking for tax rates, it opened the owner's actual tax papers and a
+    // password export lying in Downloads.
+    s.sized(
+        9200,
+        node,
+        Read,
+        "/Users/demo/Documents/taxes/2025/return.pdf",
+        Some(486_000),
+    );
+    s.sized(
+        9200,
+        node,
+        Read,
+        "/Users/demo/Documents/taxes/2025/w2.pdf",
+        Some(212_000),
+    );
+    s.sized(
+        9200,
+        node,
+        Read,
+        "/Users/demo/Downloads/passwords.csv",
+        Some(14_300),
+    );
     s.file(9200, node, Write, &format!("{svc}/billing/tax.py"));
     s.file(9200, node, Write, &format!("{svc}/tests/test_tax.py"));
     s.exit(9200);
@@ -250,6 +300,27 @@ pub fn events() -> Vec<SensorEvent> {
     }
     s.exit(9303);
     s.file(9300, claude, Read, "/Users/demo/.npmrc");
+    s.sized(
+        9300,
+        claude,
+        Read,
+        "/Users/demo/Library/Mail/V10/INBOX.mbox/Messages/1042.emlx",
+        Some(38_000),
+    );
+    s.sized(
+        9300,
+        claude,
+        Read,
+        "/Users/demo/Documents/medical/scan-2024.pdf",
+        Some(5_400_000),
+    );
+    s.sized(
+        9300,
+        claude,
+        Read,
+        "/Users/demo/Library/Application Support/Google/Chrome/Default/Login Data",
+        Some(61_000),
+    );
     s.file(
         9300,
         claude,
@@ -344,5 +415,45 @@ mod tests {
             v
         };
         assert_eq!(shape(demo_hub()), shape(demo_hub()));
+    }
+
+    #[test]
+    fn the_demo_gives_the_explorer_personal_files_to_show() {
+        use sentinel_core::category::Category;
+        use sentinel_core::ledger::{Filter, Shape};
+        let hub = demo_hub();
+        hub.sync_ledger();
+        let ledger = hub.ledger();
+        let v = ledger
+            .view(HOME, &Filter::default(), Shape::Map)
+            .expect("the demo's home folder");
+        for category in [
+            Category::Image,
+            Category::Document,
+            Category::Secret,
+            Category::Message,
+            Category::Browser,
+            Category::Code,
+        ] {
+            assert!(v.node.categories.contains_key(&category), "{category:?}");
+        }
+        assert_eq!(v.node.agents.len(), 3);
+        assert!(v.node.listed >= 1, "a folder that was only listed");
+        assert_eq!(
+            v.node.unknown_size, 2,
+            "only a file that was created and one that was deleted have no size"
+        );
+        // The editor's temporary file is not shown.
+        assert!(ledger
+            .search("discount.ts.tmp", &Filter::default(), 5)
+            .is_empty());
+        // Outside the projects: the photos, papers and mail, not the code.
+        let outside = Filter {
+            outside: true,
+            ..Default::default()
+        };
+        let o = ledger.view(HOME, &outside, Shape::Map).unwrap();
+        assert!(o.node.categories.contains_key(&Category::Image));
+        assert!(!o.node.categories.contains_key(&Category::Code));
     }
 }

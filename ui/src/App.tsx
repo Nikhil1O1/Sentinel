@@ -2,12 +2,14 @@ import { KeyRound, ShieldCheck, WifiOff } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { coalesce } from "./lib/coalesce";
 import { parseRoute, sessionHash } from "./lib/route";
+import { DEFAULT_FILTERS, type SeenFilters } from "./lib/seen";
 import { api, NotFound, Unauthorized, type Access, type HeldConnection, type LiveEvent, type Rules, type SessionDetail, type SessionSummary, type Status } from "./lib/api";
 import { Sidebar, type Route } from "./components/Sidebar";
 import { HeldBanner } from "./components/HeldBanner";
 import { SessionView } from "./views/SessionView";
 import { AlertsView } from "./views/AlertsView";
 import { RulesView } from "./views/RulesView";
+import { SeenView } from "./views/SeenView";
 
 export default function App() {
   const [route, setRoute] = useState<Route>(() => parseRoute(location.hash));
@@ -23,6 +25,10 @@ export default function App() {
   // The last request couldn't reach Sentinel at all.
   const [offline, setOffline] = useState(false);
   const [now, setNow] = useState(Date.now());
+  // "What AI has seen" keeps its filters when you visit a session and come back.
+  const [seenFilters, setSeenFilters] = useState<SeenFilters>(DEFAULT_FILTERS);
+  // Counts up when new accesses were recorded, so that page asks again.
+  const [seenTick, setSeenTick] = useState(0);
   const routeRef = useRef(route);
   routeRef.current = route;
 
@@ -36,17 +42,22 @@ export default function App() {
     };
   }, []);
 
-  const guard = useCallback(<T,>(p: Promise<T>, set: (v: T) => void) => {
-    p.then((v) => {
-      setOffline(false);
-      set(v);
-    }).catch((e) => {
-      if (e instanceof Unauthorized) setLocked(true);
-      // fetch rejects with a TypeError only when the server can't be reached.
-      else if (e instanceof TypeError) setOffline(true);
-      else console.error(e);
-    });
+  const onFetchError = useCallback((e: unknown) => {
+    if (e instanceof Unauthorized) setLocked(true);
+    // fetch rejects with a TypeError only when the server can't be reached.
+    else if (e instanceof TypeError) setOffline(true);
+    else console.error(e);
   }, []);
+
+  const guard = useCallback(
+    <T,>(p: Promise<T>, set: (v: T) => void) => {
+      p.then((v) => {
+        setOffline(false);
+        set(v);
+      }).catch(onFetchError);
+    },
+    [onFetchError],
+  );
 
   const refreshList = useCallback(() => {
     guard(api.sessions(), setSessions);
@@ -108,6 +119,10 @@ export default function App() {
     if (locked) return;
     const list = coalesce(refreshList, 400, 1500);
     const detail = coalesce(refreshDetail, 250, 1000);
+    // New accesses only matter to "What AI has seen" while it is open and in view.
+    const seen = coalesce(() => document.visibilityState === "visible" && setSeenTick((t) => t + 1), 3_000, 6_000);
+    const onVisible = () => routeRef.current.view === "seen" && document.visibilityState === "visible" && setSeenTick((t) => t + 1);
+    document.addEventListener("visibilitychange", onVisible);
     const source = new EventSource("/api/live");
     const schedule = (sessionId: string | null) => {
       list.schedule();
@@ -116,6 +131,7 @@ export default function App() {
     };
     source.onmessage = (m) => {
       const event = JSON.parse(m.data) as LiveEvent;
+      if ((event.type === "access" || event.type === "session_started") && routeRef.current.view === "seen") seen.schedule();
       if (event.type === "sensor_status") return schedule(null);
       schedule("session_id" in event ? event.session_id : "id" in event ? event.id : null);
     };
@@ -126,8 +142,10 @@ export default function App() {
     source.onerror = () => schedule(null);
     return () => {
       source.close();
+      document.removeEventListener("visibilitychange", onVisible);
       list.cancel();
       detail.cancel();
+      seen.cancel();
     };
   }, [locked, refreshList, refreshDetail]);
 
@@ -137,7 +155,7 @@ export default function App() {
   // The tab title says where you are, and shows protected hits when the page is in the background.
   useEffect(() => {
     const place =
-      route.view === "session" && detail && detail !== "missing" ? detail.summary.agent : route.view === "alerts" ? "Protected hits" : route.view === "rules" ? "Rules" : null;
+      route.view === "session" && detail && detail !== "missing" ? detail.summary.agent : route.view === "alerts" ? "Protected hits" : route.view === "rules" ? "Rules" : route.view === "seen" ? "What AI has seen" : null;
     document.title = `${alertCount > 0 ? `(${alertCount.toLocaleString()}) ` : ""}${place ? `${place} · ` : ""}Sentinel`;
   }, [route, detail, alertCount]);
 
@@ -159,6 +177,7 @@ export default function App() {
         )}
         <HeldBanner held={held} agentOf={(id) => sessions.find((s) => s.id === id)?.agent ?? "An AI tool"} offline={offline} onAnswered={refreshList} />
         <div className="flex min-h-0 min-w-0 flex-1">
+          {route.view === "seen" && <SeenView path={route.path} filters={seenFilters} onFilters={setSeenFilters} home={home} status={status} sessions={sessions} now={now} tick={seenTick} onError={onFetchError} />}
           {route.view === "alerts" && <AlertsView alerts={alerts} total={alertCount} sessions={sessions} home={home} />}
           {route.view === "rules" && <RulesView rules={rules} />}
           {route.view === "session" &&

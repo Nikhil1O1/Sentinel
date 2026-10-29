@@ -53,6 +53,9 @@ pub enum SensorEvent {
         is_dir: bool,
         /// The OS refused the access before it happened (Linux block rules).
         refused: bool,
+        /// The file's size in bytes, when the access is a read or run of a
+        /// file and the OS reports it.
+        size: Option<u64>,
     },
 }
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, mock, test } from "node:test";
-import { api, FILE_KINDS, KINDS, NotFound, Unauthorized } from "../src/lib/api.ts";
+import { api, failureReason, FILE_KINDS, KINDS, NotFound, Unauthorized } from "../src/lib/api.ts";
 
 type Call = { url: string; init?: RequestInit };
 
@@ -99,4 +99,14 @@ test("file kinds are every kind but connect", () => {
     FILE_KINDS,
     KINDS.filter((k) => k !== "connect"),
   );
+});
+
+test("a refusal is told in the server's words, and only an unreachable Sentinel gets advice", async () => {
+  respond(409, "that connection isn't waiting any more");
+  const refused = await api.answerConnection(1, "allow").catch((e) => e);
+  assert.equal(failureReason(refused), "that connection isn't waiting any more");
+  // fetch rejects with a TypeError when it can't get an answer at all.
+  const unreachable = failureReason(new TypeError("Failed to fetch"));
+  assert.match(unreachable, /still running/);
+  assert.equal(failureReason("odd"), "odd");
 });

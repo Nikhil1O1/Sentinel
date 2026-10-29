@@ -7,6 +7,7 @@
 //! same state update on its own, which is how a journal is restored.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use sentinel_model::{
     Access, AccessKind, Command, LiveEvent, ProcessInfo, RuleAction, RuleHit, SessionId,
@@ -212,7 +213,7 @@ pub struct Output {
 }
 
 pub struct Engine {
-    config: Config,
+    config: Arc<Config>,
     /// Pids of live processes that belong to a session.
     pids: HashMap<i32, SessionId>,
     sessions: HashMap<SessionId, Session>,
@@ -227,7 +228,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(config: Config) -> Self {
         Self {
-            config,
+            config: Arc::new(config),
             pids: HashMap::new(),
             sessions: HashMap::new(),
             order: Vec::new(),
@@ -238,6 +239,12 @@ impl Engine {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The rules, shared with whatever needs to match paths without holding
+    /// the engine.
+    pub fn shared_config(&self) -> Arc<Config> {
+        Arc::clone(&self.config)
     }
 
     pub fn sessions(&self) -> impl DoubleEndedIterator<Item = &Session> {
@@ -453,6 +460,7 @@ impl Engine {
                 to_path,
                 is_dir,
                 refused,
+                size,
             } => {
                 if *pid == self.own_pid {
                     return out;
@@ -502,6 +510,7 @@ impl Engine {
                 ) {
                     let access = Access {
                         refused: *refused,
+                        size: *size,
                         ..access
                     };
                     out.freeze = self.freeze_request(&access);
@@ -743,21 +752,23 @@ impl Engine {
         if let Some((file, _)) = downloaded.get(&normalized(executable)) {
             return Some(file.clone());
         }
-        if !detect::is_runner(executable) && !args.first().is_some_and(|a| detect::is_runner(a)) {
+        // The interpreter is the program, or `argv[0]` when it was started
+        // through something else (`env node app.js`).
+        let interpreter = if detect::is_runner(executable) {
+            executable
+        } else {
+            args.first().filter(|a| detect::is_runner(a))?
+        };
+        let detect::Entry::Script(script) = detect::entry(interpreter, args.get(1..)?) else {
             return None;
-        }
-        args.iter()
-            .skip(1)
-            .filter(|a| !a.starts_with('-'))
-            .find_map(|a| {
-                let full = match cwd {
-                    Some(dir) if !is_absolute(a) => join(dir, a),
-                    _ => a.clone(),
-                };
-                downloaded
-                    .get(&normalized(&full))
-                    .map(|(file, _)| file.clone())
-            })
+        };
+        let full = match cwd {
+            Some(dir) if !is_absolute(script) => join(dir, script),
+            _ => script.to_string(),
+        };
+        downloaded
+            .get(&normalized(&full))
+            .map(|(file, _)| file.clone())
     }
 
     /// Build the access for a file event, or `None` if it is noise or a
@@ -841,6 +852,7 @@ impl Engine {
             is_dir,
             protected,
             refused: false,
+            size: None,
         })
     }
 
@@ -1020,7 +1032,7 @@ fn join(dir: &str, path: &str) -> String {
 
 /// A path as the same file is spelled everywhere: macOS reports `/tmp` as
 /// `/private/tmp`.
-fn normalized(path: &str) -> String {
+pub(crate) fn normalized(path: &str) -> String {
     match path.strip_prefix("/private") {
         Some(rest) if ["/tmp", "/var", "/etc"].iter().any(|d| rest.starts_with(d)) => {
             rest.to_string()
@@ -1072,6 +1084,7 @@ mod tests {
             to_path: None,
             is_dir: kind == AccessKind::List,
             refused: false,
+            size: None,
         }
     }
 
@@ -1087,6 +1100,7 @@ mod tests {
             to_path: None,
             is_dir: false,
             refused: false,
+            size: None,
         }
     }
 
@@ -1261,6 +1275,40 @@ mod tests {
         let ran = accesses(&out, "/tmp/payload");
         assert_eq!(ran.len(), 1, "one access, not two");
         assert!(ran[0].protected.is_some());
+    }
+
+    #[test]
+    fn a_downloaded_data_file_given_to_a_script_is_not_flagged() {
+        let mut e = strict_engine();
+        let id = start_claude(&mut e);
+        download(&mut e, 101, "/Users/me/code/app/data.json");
+        // The script is `analyze.py`; `data.json` is only what it reads.
+        for (pid, exe, args) in [
+            (
+                102,
+                "/usr/bin/python3",
+                &["python3", "analyze.py", "data.json"][..],
+            ),
+            (
+                103,
+                "/usr/local/bin/node",
+                &["node", "-r", "dotenv/config", "app.js", "data.json"][..],
+            ),
+            (104, "/bin/sh", &["sh", "-c", "wc -l", "data.json"][..]),
+            (
+                105,
+                "/usr/bin/python3",
+                &["python3", "-m", "json.tool", "data.json"][..],
+            ),
+        ] {
+            let out = e.handle(&exec(1_300 + i64::from(pid), pid, 100, exe, args));
+            assert!(out.freeze.is_none(), "{args:?} froze the session");
+            assert!(
+                accesses(&out, "/Users/me/code/app/data.json").is_empty(),
+                "{args:?}"
+            );
+        }
+        assert!(e.session(&id).unwrap().alerts.is_empty());
     }
 
     #[test]
@@ -1628,6 +1676,7 @@ mod tests {
             to_path: Some("/Users/me/clients/acme/x".into()),
             is_dir: false,
             refused: false,
+            size: None,
         });
         let s = e.session(&id).unwrap();
         assert_eq!(s.paths["/Users/me/tmp/x"].protected, None);
@@ -1736,6 +1785,7 @@ mod tests {
             to_path: Some("/Users/me/clients/acme/f2".into()),
             is_dir: false,
             refused: false,
+            size: None,
         });
         let s = e.session(&id).unwrap();
         let mut recount = BTreeMap::new();
@@ -1762,6 +1812,7 @@ mod tests {
             to_path: None,
             is_dir: false,
             refused: true,
+            size: None,
         });
         let s = e.session(&id).unwrap();
         assert!(s.alerts[0].refused);

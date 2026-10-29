@@ -355,7 +355,7 @@ impl EventSource for FanotifySource {
                 }
                 stats.lines += 1;
                 let path = fd_path(&event_fd);
-                let is_dir = is_dir(&event_fd);
+                let (is_dir, size) = stat(&event_fd);
                 let ts = now_ms();
                 if let Some((p, m, l, t, allow)) = &last {
                     if *p == pid && *m == meta.mask && *l == path && ts - t <= DUPLICATE_WINDOW_MS {
@@ -444,6 +444,9 @@ impl EventSource for FanotifySource {
                         to_path: None,
                         is_dir,
                         refused: false,
+                        // What the file holds now: for an open, what is about
+                        // to be read; after a write, what was written.
+                        size: if kind == AccessKind::List { None } else { size },
                     })
                     .collect();
                 let mut allow = true;
@@ -600,12 +603,20 @@ fn fd_path(fd: &OwnedFd) -> String {
         .unwrap_or_default()
 }
 
-fn is_dir(fd: &OwnedFd) -> bool {
+/// Whether the file is a directory, and its size if it is not.
+fn stat(fd: &OwnedFd) -> (bool, Option<u64>) {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: fstat fills `st` on success; it's only read then.
-    unsafe {
-        libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) == 0
-            && st.assume_init().st_mode & libc::S_IFMT == libc::S_IFDIR
+    let st = unsafe {
+        if libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) != 0 {
+            return (false, None);
+        }
+        st.assume_init()
+    };
+    if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+        (true, None)
+    } else {
+        (false, u64::try_from(st.st_size).ok())
     }
 }
 
