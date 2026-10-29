@@ -1107,8 +1107,24 @@ fn spellings(path: &str, cwd: &str, home: &str) -> Vec<String> {
 fn real_path(path: &Path) -> Option<PathBuf> {
     let parts: Vec<Component> = path.components().collect();
     (1..=parts.len()).rev().find_map(|n| {
-        let real = std::fs::canonicalize(parts[..n].iter().collect::<PathBuf>()).ok()?;
+        let real = canonical(&parts[..n].iter().collect::<PathBuf>()).ok()?;
         Some(lexical(&real.join(parts[n..].iter().collect::<PathBuf>())))
+    })
+}
+
+/// [`std::fs::canonicalize`] without the `\\?\` Windows puts in front,
+/// which no rule spells (and whose `?` is a wildcard to a glob).
+fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    let real = std::fs::canonicalize(path)?;
+    let Some(text) = real.to_str().filter(|_| cfg!(windows)) else {
+        return Ok(real);
+    };
+    Ok(match text.strip_prefix(r"\\?\") {
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(rest),
+        },
+        None => real,
     })
 }
 
@@ -1709,7 +1725,7 @@ mod tests {
     /// `keys` link into it.
     fn disk_home() -> (tempfile::TempDir, Config, String) {
         let dir = tempfile::tempdir().unwrap();
-        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let home = canonical(dir.path()).unwrap();
         std::fs::create_dir_all(home.join(".ssh")).unwrap();
         std::fs::write(home.join(".ssh/id_rsa"), "k").unwrap();
         std::fs::create_dir_all(home.join("code/app/src")).unwrap();

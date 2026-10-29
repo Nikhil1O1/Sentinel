@@ -1387,7 +1387,10 @@ mod tests {
                 std::fs::write(&path, &text).unwrap();
                 return;
             }
-            let expected = std::fs::read_to_string(&path).unwrap_or_default();
+            // A Windows checkout may have turned the fixture's line ends into CRLF.
+            let expected = std::fs::read_to_string(&path)
+                .unwrap_or_default()
+                .replace("\r\n", "\n");
             assert!(
                 expected == text,
                 "{name}.json is out of date with what the server sends; if the change is \

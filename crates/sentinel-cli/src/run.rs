@@ -521,6 +521,9 @@ mod tests {
         assert!(at("localhost:*") < at("unix-socket") && at("unix-socket") < at("localhost:7879"));
     }
 
+    // The profile is macOS's; on a Windows runner `/a` exists (as `D:\a`)
+    // and gains a second spelling.
+    #[cfg(unix)]
     #[test]
     fn deeper_file_rules_come_later_and_a_deny_follows_an_allow_of_the_same_path() {
         let block = BlockPaths {

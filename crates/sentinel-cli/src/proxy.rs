@@ -953,6 +953,7 @@ mod tests {
     /// A spelling the standard parser doesn't take for an address, but the
     /// system's resolver does (`127.1` is 127.0.0.1).
     #[tokio::test]
+    #[cfg_attr(windows, ignore = "Windows' resolver doesn't read 127.1 as an address")]
     async fn a_name_that_resolves_to_this_machine_is_refused_too() {
         let echo = echo_server().await;
         let policy = HostPolicy::new(&[], false);
