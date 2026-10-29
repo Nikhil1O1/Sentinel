@@ -276,7 +276,13 @@ test("rules", () => {
       preset: oneOf(["standard", "strict"]),
       agent: list(shape<Rules["agent"][number]>({ name: str, match: list(str) })),
       protect: list(
-        shape<Rules["protect"][number]>({ name: str, paths: list(str), except: list(str), action: oneOf(["alert", "pause", "block"]) }),
+        shape<Rules["protect"][number]>({
+          name: str,
+          paths: list(str),
+          except: list(str),
+          action: oneOf(["alert", "pause", "block"]),
+          kinds: optional(list(oneOf(["list", "read", "write", "create", "delete", "rename", "exec", "connect"]))),
+        }),
       ),
       ignore: list(str),
       network: shape<Rules["network"]>({ allow: list(str) }),

@@ -539,10 +539,13 @@ impl Ledger {
                 // A rename: the source is gone, the destination is new, and
                 // each end has its own rule. The destination takes the size
                 // the source had.
-                let from_hit = self.config.protected(&a.path).map(|h| h.rule);
+                let from_hit = self.config.protected(&a.path, a.kind).map(|h| h.rule);
                 self.touch(a, &a.path, AccessKind::Rename, from_hit, a.size);
                 let size = self.size_of(&a.path);
-                let to_hit = self.config.protected(to).map(|h| h.rule);
+                let to_hit = self
+                    .config
+                    .protected(to, AccessKind::Create)
+                    .map(|h| h.rule);
                 self.touch(a, to, AccessKind::Create, to_hit, size);
             }
             None => {
@@ -1102,7 +1105,7 @@ impl Ledger {
                 .map(|&a| self.agent_name(a).to_string())
                 .collect(),
             categories,
-            covered: self.config.protected(&path),
+            covered: self.config.covered(&path),
             file: node.seen.as_deref().map(|s| self.file(s)),
             children,
             more: mores.remove(&id),
@@ -1225,7 +1228,7 @@ impl Ledger {
                     last_ts,
                     agents,
                     categories: BTreeMap::new(),
-                    covered: self.config.protected(&path),
+                    covered: self.config.covered(&path),
                     file: node.seen.as_deref().map(|s| self.file(s)),
                     children: Vec::new(),
                     more: None,

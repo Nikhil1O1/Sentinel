@@ -104,7 +104,7 @@ export interface Rules {
   replace_defaults: boolean;
   preset: "standard" | "strict";
   agent: { name: string; match: string[] }[];
-  protect: { name: string; paths: string[]; except: string[]; action: RuleAction }[];
+  protect: { name: string; paths: string[]; except: string[]; action: RuleAction; kinds?: AccessKind[] }[];
   ignore: string[];
   /** What an agent started with `sentinel run` may reach. */
   network: { allow: string[] };

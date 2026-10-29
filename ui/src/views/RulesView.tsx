@@ -25,7 +25,10 @@ export function RulesView({ rules }: { rules: Rules | null }) {
             {rules.protect.map((r) => (
               <div key={r.name} className="rounded-xl border border-zinc-200 p-3 dark:border-zinc-800">
                 <div className="flex items-center justify-between">
-                  <span className="font-medium">{r.name}</span>
+                  <span className="font-medium">
+                    {r.name}
+                    {r.kinds?.length ? <span className="ml-1.5 text-[11px] font-normal text-zinc-500">only on {r.kinds.join(", ")}</span> : null}
+                  </span>
                   <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${ACTION[r.action]}`}>{r.action}</span>
                 </div>
                 <div className="mt-1.5 flex flex-wrap gap-1">

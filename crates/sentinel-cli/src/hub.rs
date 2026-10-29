@@ -363,7 +363,13 @@ impl Hub {
     }
 
     fn stop(&self, session: SessionId, pids: &[i32]) -> Result<(), String> {
-        let result = freeze::signal_all(pids, Signal::Stop)
+        // Windows counts suspends, so a pid stopped twice would stay frozen
+        // after one resume; stop each pid once.
+        let new: Vec<i32> = {
+            let all = FROZEN.lock().unwrap_or_else(|e| e.into_inner());
+            pids.iter().filter(|p| !all.contains(p)).copied().collect()
+        };
+        let result = freeze::signal_all(&new, Signal::Stop)
             .map(|_| ())
             .map_err(|e| e.to_string());
         if result.is_ok() {
@@ -401,7 +407,11 @@ impl Hub {
     /// in a watched session opens a path under a `block` rule.
     pub fn gate(&self, event: &SensorEvent) -> bool {
         let SensorEvent::File {
-            pid, ppid, path, ..
+            pid,
+            ppid,
+            path,
+            kind,
+            ..
         } = event
         else {
             return true;
@@ -416,7 +426,7 @@ impl Hub {
         }
         engine
             .config()
-            .protected(path)
+            .protected(path, *kind)
             .is_none_or(|hit| hit.action != RuleAction::Block)
     }
 
@@ -586,7 +596,7 @@ fn write_loop(mut journal: Journal, frozen_file: PathBuf, rx: mpsc::Receiver<Wri
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use sentinel_core::config::{ConfigFile, ProtectRule};
@@ -600,6 +610,7 @@ mod tests {
                 name: "Clients".into(),
                 paths: vec!["/clients/**".into()],
                 except: vec![],
+                kinds: vec![],
                 action: RuleAction::Pause,
             }],
             ..Default::default()
@@ -624,16 +635,24 @@ mod tests {
         }
     }
 
+    /// A process that idles for a while.
+    fn sleeper() -> std::process::Child {
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        cmd.stdout(std::process::Stdio::null()).spawn().unwrap()
+    }
+
     #[test]
     fn freezes_on_pause_hit_and_late_children_then_resumes() {
-        let mut agent = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut agent = sleeper();
+        let mut child = sleeper();
         let (a, c) = (agent.id() as i32, child.id() as i32);
         let h = hub(true);
         h.handle(&exec(a, 1, "/usr/local/bin/claude"));
@@ -658,6 +677,12 @@ mod tests {
             child: c,
         });
         assert!(h.frozen.lock().unwrap()[&id].contains(&c));
+        // Reported again: already frozen, so it isn't stopped a second time.
+        h.handle(&SensorEvent::Fork {
+            ts: 4,
+            parent: a,
+            child: c,
+        });
         assert_eq!(h.release(&id, false, None).unwrap(), Released::Yes);
         assert!(h.engine().session(&id).unwrap().paused.is_none());
         assert_eq!(
@@ -671,6 +696,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     /// Whether the child `pid` is stopped, waiting up to `wait`.
     fn stopped_within(pid: i32, wait: Duration) -> bool {
         let deadline = std::time::Instant::now() + wait;
@@ -688,12 +714,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn late_seeding_adds_running_processes_but_not_exited_ones() {
-        let mut agent = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut agent = sleeper();
         let mut gone = std::process::Command::new("true").spawn().unwrap();
         gone.wait().unwrap();
         let (a, g) = (agent.id() as i32, gone.id() as i32);
@@ -711,10 +735,7 @@ mod tests {
         };
         h.seed_late(&[listed(g)]);
         assert_eq!(h.engine().session_of(g), None);
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = sleeper();
         let c = child.id() as i32;
         h.seed_late(&[listed(c)]);
         assert!(h.engine().session_of(c).is_some());
@@ -724,16 +745,11 @@ mod tests {
         let _ = child.wait();
     }
 
+    #[cfg(unix)]
     #[test]
     fn freeze_skips_a_pid_now_owned_by_another_program() {
-        let mut agent = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let mut other = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut agent = sleeper();
+        let mut other = sleeper();
         let (a, o) = (agent.id() as i32, other.id() as i32);
         let h = hub(true);
         let now = now_ms();
@@ -785,6 +801,7 @@ mod tests {
                 name: "Keys".into(),
                 paths: vec!["/keys/**".into()],
                 except: vec![],
+                kinds: vec![],
                 action: RuleAction::Block,
             }],
             ..Default::default()
@@ -810,6 +827,7 @@ mod tests {
         assert!(!h.gate(&open(500)));
         assert!(h.gate(&open(600)), "not an agent process");
     }
+    #[cfg(unix)]
     /// The one-letter process state from `ps`, e.g. "T" for stopped.
     fn state_of(pid: i32) -> String {
         let out = std::process::Command::new("ps")
@@ -819,12 +837,10 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    #[cfg(unix)]
     #[test]
     fn thaw_from_file_resumes_recorded_pids_and_removes_the_file() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = sleeper();
         let pid = child.id() as i32;
         freeze::signal_all(&[pid], Signal::Stop).unwrap();
         assert!(stopped_within(pid, Duration::from_secs(2)));
@@ -949,10 +965,7 @@ mod tests {
 
     #[test]
     fn frozen_pids_are_recorded_while_paused_and_cleared_on_release() {
-        let mut agent = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut agent = sleeper();
         let a = agent.id() as i32;
         let dir = tempfile::tempdir().unwrap();
         let (h, _, frozen) = journaled_hub(dir.path(), true);

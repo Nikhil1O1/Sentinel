@@ -17,11 +17,18 @@ cargo build --release
 
 The UI is embedded in the `sentinel` binary.
 
+On Windows, the default `x86_64-pc-windows-msvc` Rust toolchain needs the
+Visual Studio Build Tools ("Desktop development with C++"). The
+`x86_64-pc-windows-gnu` toolchain works too, but its bundled `dlltool` needs
+an assembler (`as`) on `PATH`, e.g. from WinLibs
+(`winget install BrechtSanders.WinLibs.POSIX.UCRT`).
+
 ## Use
 
 ```sh
 sentinel demo                 # made-up sessions, no root needed
-sudo sentinel watch           # live (macOS: give your terminal Full Disk Access)
+sudo sentinel watch           # live (macOS: give your terminal Full Disk Access;
+                              # Windows: run from an Administrator terminal)
 sudo sentinel serve           # browse recorded history without watching
 sentinel replay capture.jsonl # load a recorded `eslogger --format json` capture
 sentinel rules                # print the rules in force
@@ -48,7 +55,9 @@ now on (macOS and Linux).
 
 ## Rules
 
-`~/.config/sentinel/config.toml` extends the built-in rules:
+`~/.config/sentinel/config.toml` (on Windows
+`%USERPROFILE%\.config\sentinel\config.toml`) extends the built-in rules.
+Patterns always use `/`, also on Windows (`C:/work/**`):
 
 ```toml
 ignore = ["~/scratch/**"]   # top-level keys come before any [[table]]
@@ -59,6 +68,12 @@ preset = "strict"           # built-in SSH key, .env, private key and cloud
 name = "Client work"
 paths = ["~/clients/**"]
 action = "pause"        # alert | pause | block
+
+[[protect]]
+name = "Deploy config"
+paths = ["~/deploy/**"]
+kinds = ["write", "create", "delete", "rename"]   # only changes count; default: every kind
+action = "block"
 
 [[agent]]
 name = "My agent"
@@ -71,6 +86,15 @@ allow = ["*.corp.example"]   # hosts `sentinel run` always lets through
 `strict` also pauses a session that runs a file it just downloaded with `curl`
 or `wget`; without it that is an alert. Rules you write keep the action you
 give them.
+
+Two built-in rules only count changes. **Agent and Sentinel settings**
+(`~/.claude/settings*.json`, `~/.codex/config.toml`, `~/.config/sentinel/**`,
+…) guards the files that could switch Sentinel or an agent's hook off; strict
+**blocks** changes to them. **Persistence** (shell startup files,
+`~/.ssh/authorized_keys`, launch agents, systemd user units, the Windows
+Startup folder, git hooks) is where code goes to run again later; strict
+**pauses** on changes. Both alert otherwise. Run `sentinel rules` to see
+everything in force.
 
 ## Launching an agent through Sentinel (network and block paths, macOS)
 
@@ -121,7 +145,9 @@ the agent without it. macOS only for now; Linux and Windows aren't supported.
 Claude Code, Gemini CLI and Cursor can run a command before each tool call.
 `sentinel hook <agent>` is that command: it refuses tool calls that touch a
 `block` path and asks first (where the agent can ask) for `pause` paths. It
-needs no root and works on every OS.
+needs no root and works on every OS. It reads Windows spellings of paths too
+(`C:\Users\me`, Git Bash's `/c/Users/me`, `~\`, `$env:USERPROFILE`,
+`%USERPROFILE%`).
 
 ```sh
 sentinel hook print-config claude-code   # or gemini-cli, cursor
@@ -147,3 +173,7 @@ alert for agents without hooks too.
 
 `sentinel run` (network confinement and sandboxed `block` paths) is macOS only
 for now.
+
+Watch mode on macOS and Windows reports accesses after they happen, so a pause
+stops what comes next, not the read that triggered it. Hooks (and, on Linux,
+`block` rules) are what stop an access beforehand.

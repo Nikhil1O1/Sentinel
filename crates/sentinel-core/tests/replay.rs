@@ -29,6 +29,7 @@ fn pausing_ssh() -> Config {
             name: "Keys".into(),
             paths: vec!["~/.ssh/**".into()],
             except: vec![],
+            kinds: vec![],
             action: RuleAction::Pause,
         }],
         ..Default::default()

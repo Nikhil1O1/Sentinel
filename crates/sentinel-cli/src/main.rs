@@ -44,7 +44,8 @@ struct ConfigArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Watch live (needs root; on macOS also Full Disk Access for the terminal).
+    /// Watch live (needs root or, on Windows, Administrator; on macOS also Full
+    /// Disk Access for the terminal).
     Watch {
         #[command(flatten)]
         serve: ServeArgs,
@@ -351,9 +352,14 @@ fn watch(
     let home = paths::user_home();
     let config = load_config(&config, &home)?;
     if !paths::is_root() {
-        eprintln!("sentinel: not running as root; the OS will refuse the event stream");
+        eprintln!(
+            "sentinel: not running as {}; the OS will refuse the event stream",
+            paths::ROOT
+        );
     }
     let data_dir = data_dir.unwrap_or_else(|| paths::default_data_dir(&home));
+    paths::create_private_dir(&data_dir)
+        .with_context(|| format!("creating {}", data_dir.display()))?;
     let journal_path = data_dir.join("journal.jsonl");
     let frozen_path = data_dir.join("frozen.json");
     // A previous run that was killed may have left agents stopped.

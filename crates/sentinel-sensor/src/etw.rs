@@ -46,6 +46,9 @@ mod event_id {
     pub const CREATE_NEW_FILE: u16 = 30;
 }
 
+/// ETW session names are this plus the pid.
+const SESSION_PREFIX: &str = "Sentinel-";
+
 const EVENT_QUEUE: usize = 65_536;
 const OPENS_CAP: usize = 100_000;
 
@@ -141,8 +144,9 @@ impl EventSource for EtwSource {
             })
             .build();
 
+        stop_stale_sessions();
         let trace = UserTrace::new()
-            .named(format!("Sentinel-{}", std::process::id()))
+            .named(format!("{SESSION_PREFIX}{}", std::process::id()))
             .enable(process)
             .enable(file)
             .start_and_process()
@@ -310,6 +314,43 @@ fn on_file(st: &mut State, record: &EventRecord, parser: &Parser) -> Option<Sens
         refused: false,
         size: None,
     })
+}
+
+/// A Sentinel that was killed leaves its ETW session running until reboot,
+/// keeping the kernel providers on and holding one of the few sessions
+/// Windows allows. Stop those whose process is gone.
+fn stop_stale_sessions() {
+    let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let Ok(out) = std::process::Command::new(format!(r"{system}\System32\logman.exe"))
+        .args(["query", "-ets"])
+        .output()
+    else {
+        return;
+    };
+    let listing = String::from_utf8_lossy(&out.stdout);
+    for name in listing.split_whitespace() {
+        let Some(pid) = name
+            .strip_prefix(SESSION_PREFIX)
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid != std::process::id() && !process_exists(pid) {
+            let _ = ferrisetw::trace::stop_trace_by_name(name);
+        }
+    }
+}
+
+fn process_exists(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    let pid = Pid::from_u32(pid);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    system.process(pid).is_some()
 }
 
 /// Command line and working directory of the process that started at

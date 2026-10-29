@@ -15,6 +15,9 @@ test("tildify swaps the home folder for ~, but only at a folder boundary", () =>
   assert.equal(tildify("/Users/me/.ssh/id_rsa", "/Users/me"), "~/.ssh/id_rsa");
   assert.equal(tildify("/Users/me", "/Users/me"), "~");
   assert.equal(tildify("/Users/meow/x", "/Users/me"), "/Users/meow/x");
+  // Windows homes match whatever the case, as the file system does.
+  assert.equal(tildify("c:/users/ME/.ssh/id_rsa", "C:/Users/me"), "~/.ssh/id_rsa");
+  assert.equal(tildify("/users/me/x", "/Users/me"), "/users/me/x");
   assert.equal(tildify("/etc/hosts", "/Users/me"), "/etc/hosts");
   assert.equal(tildify("/Users/me/x", null), "/Users/me/x");
   assert.equal(tildify("/Users/me/x", ""), "/Users/me/x");

@@ -484,7 +484,7 @@ async fn seen_rule(State(state): State<AppState>, Query(q): Query<SeenQuery>) ->
     };
     Json(RuleSnippet {
         toml: sentinel_core::config::protect_snippet(path, is_dir, action, ledger.home()),
-        covered: ledger.config().protected(path),
+        covered: ledger.config().covered(path),
         is_dir,
     })
     .into_response()
@@ -789,6 +789,7 @@ mod tests {
                 name: "Clients".into(),
                 paths: vec!["/clients/**".into()],
                 except: vec![],
+                kinds: vec![],
                 action: RuleAction::Pause,
             }],
             ..Default::default()
@@ -1429,6 +1430,7 @@ mod tests {
                     name: "Clients".into(),
                     paths: vec!["/clients/**".into()],
                     except: vec![],
+                    kinds: vec![],
                     action: RuleAction::Pause,
                 }],
                 ..Default::default()

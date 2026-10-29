@@ -14,7 +14,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use sentinel_core::config::CASE_INSENSITIVE;
 use sentinel_core::detect;
 use sentinel_core::Config;
-use sentinel_model::{RuleAction, RuleHit};
+use sentinel_model::{AccessKind, RuleAction, RuleHit};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -160,8 +160,15 @@ fn decide(config: &Config, guard: &GlobSet, call: &Call) -> Verdict {
         .into_iter()
         .map(forward)
         .collect();
+    // A shell command's paths are taken as reads: which of its words it
+    // writes isn't known, and the agent-settings guard covers the rest.
+    let kind = if writes(&call.tool) {
+        AccessKind::Write
+    } else {
+        AccessKind::Read
+    };
     let touched = paths.iter().filter_map(|p| {
-        let hit = config.protected(p)?;
+        let hit = config.protected(p, kind)?;
         let reason = format!(
             "Sentinel: {} touches {p}, which is protected by \"{}\".",
             call.tool, hit.rule
@@ -275,6 +282,18 @@ fn rank(hit: &RuleHit) -> u8 {
         RuleAction::Pause => 1,
         RuleAction::Block => 2,
     }
+}
+
+/// Whether a tool changes the files it names (`Write`, `Edit`,
+/// `write_file`, `replace`, ...), by its name.
+fn writes(tool: &str) -> bool {
+    let tool = tool.to_ascii_lowercase();
+    [
+        "write", "edit", "create", "delete", "remove", "move", "rename", "patch", "replace",
+        "update", "mkdir", "touch", "save", "append",
+    ]
+    .iter()
+    .any(|w| tool.contains(w))
 }
 
 /// Tool-input keys that hold a path, across Claude Code and Gemini CLI.
@@ -397,13 +416,19 @@ fn searched_folders(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<Str
     out
 }
 
+/// `cd` and its PowerShell and cmd spellings.
 fn is_cd(word: &str) -> bool {
-    word == "cd" || word == "pushd"
+    ["cd", "pushd", "chdir", "set-location", "sl"]
+        .iter()
+        .any(|c| word.eq_ignore_ascii_case(c))
 }
 
-/// `cd -P dir`, `cd -- dir`: options come before the target.
+/// `cd -P dir`, `cd -- dir`, cmd's `cd /d dir`: options come before the
+/// target.
 fn cd_target(words: &[String]) -> Option<&String> {
-    words[1..].iter().find(|w| !w.starts_with('-'))
+    words[1..]
+        .iter()
+        .find(|w| !w.starts_with('-') && !w.eq_ignore_ascii_case("/d"))
 }
 
 /// One command of a command line.
@@ -634,12 +659,52 @@ fn resolved(path: &str, dir: &str, home: &str) -> String {
 }
 
 fn is_absolute(path: &str) -> bool {
-    path.starts_with('/') || path.as_bytes().get(1) == Some(&b':')
+    path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':')
 }
 
-/// Expand `$HOME` and `${HOME}`, the variables most likely to hide a path.
+/// Expand the variables most likely to hide the home folder, in sh
+/// (`$HOME`, `${HOME}`), PowerShell (`$env:USERPROFILE`) and cmd
+/// (`%USERPROFILE%`) spelling.
 fn expand_vars(s: &str, home: &str) -> String {
-    s.replace("${HOME}", home).replace("$HOME", home)
+    let mut s = s.to_string();
+    for name in ["HOME", "USERPROFILE"] {
+        for var in [
+            format!("${{env:{name}}}"),
+            format!("$env:{name}"),
+            format!("${{{name}}}"),
+            format!("%{name}%"),
+            format!("${name}"),
+        ] {
+            s = replace_var(&s, &var, home);
+        }
+    }
+    s
+}
+
+/// Replace `var` (matched case-insensitively, as PowerShell and cmd do)
+/// where it isn't the start of a longer name such as `$HOMEPATH`.
+fn replace_var(s: &str, var: &str, value: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let var = var.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut rest = 0;
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(&var).map(|i| i + from) {
+        let end = i + var.len();
+        let longer = !var.ends_with(['}', '%'])
+            && lower[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !longer {
+            out.push_str(&s[rest..i]);
+            out.push_str(value);
+            rest = end;
+        }
+        from = end;
+    }
+    out.push_str(&s[rest..]);
+    out
 }
 
 /// Marks a command boundary in [`shell_words`]' output; can't occur as a word.
@@ -707,13 +772,35 @@ fn shell_words_with(command: &str, windows: bool, split_eq: bool) -> Vec<String>
 
 /// Absolute and `~`-expanded, with any `.` and `..` still in it.
 fn absolute(path: &str, cwd: &str, home: &str) -> PathBuf {
+    let drive = if cfg!(windows) {
+        msys_drive(path)
+    } else {
+        None
+    };
     if path == "~" {
         PathBuf::from(home)
-    } else if let Some(rest) = path.strip_prefix("~/") {
+    } else if let Some(rest) = path.strip_prefix("~/").or(path.strip_prefix("~\\")) {
         Path::new(home).join(rest)
+    } else if let Some(drive) = drive {
+        PathBuf::from(drive)
     } else {
         Path::new(cwd).join(path)
     }
+}
+
+/// Git Bash's `/c/Users/me` spelling of `C:/Users/me`.
+fn msys_drive(path: &str) -> Option<String> {
+    let rest = path.strip_prefix('/')?;
+    let mut chars = rest.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    let tail = chars.as_str();
+    (tail.is_empty() || tail.starts_with('/')).then(|| {
+        format!(
+            "{}:/{}",
+            letter.to_ascii_uppercase(),
+            tail.trim_start_matches('/')
+        )
+    })
 }
 
 /// `.` and `..` applied by name, without looking at the disk.
@@ -884,12 +971,14 @@ mod tests {
                     name: "Client work".into(),
                     paths: vec!["~/clients/**".into()],
                     except: vec![],
+                    kinds: vec![],
                     action: RuleAction::Pause,
                 },
                 ProtectRule {
                     name: "Keys".into(),
                     paths: vec!["~/.ssh/**".into()],
                     except: vec![],
+                    kinds: vec![],
                     action: RuleAction::Block,
                 },
             ],
@@ -1271,6 +1360,7 @@ mod tests {
                 name: "Keys".into(),
                 paths: vec!["~/.ssh/**".into()],
                 except: vec![],
+                kinds: vec![],
                 action: RuleAction::Block,
             }],
             ..Default::default()
@@ -1368,6 +1458,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn windows_shell_spellings_of_home() {
+        assert_eq!(
+            expand_vars(
+                r"type %UserProfile%\x $env:USERPROFILE ${env:home} $HOMEPATH",
+                "H"
+            ),
+            r"type H\x H H $HOMEPATH"
+        );
+        assert!(is_cd("Set-Location") && is_cd("chdir") && !is_cd("cdx"));
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            cd_target(&words(&["cd", "/d", r"C:\x"])).map(String::as_str),
+            Some(r"C:\x")
+        );
+    }
+
+    #[test]
+    fn writing_tools_are_writes() {
+        for tool in [
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "write_file",
+            "replace",
+            "NotebookEdit",
+        ] {
+            assert!(writes(tool), "{tool}");
+        }
+        for tool in ["Read", "Grep", "Glob", "Bash", "read_file", "LS"] {
+            assert!(!writes(tool), "{tool}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_paths_match_rules() {
@@ -1377,6 +1501,7 @@ mod tests {
                     name: "Keys".into(),
                     paths: vec!["~/.ssh/**".into()],
                     except: vec![],
+                    kinds: vec![],
                     action: RuleAction::Block,
                 }],
                 ..Default::default()
@@ -1396,6 +1521,28 @@ mod tests {
             ("Read", json!({"file_path": r"C:\Users\me\.ssh\id_rsa"})),
             ("Bash", json!({"command": r"type C:\Users\me\.ssh\id_rsa"})),
             ("Bash", json!({"command": r"type ..\.ssh\id_rsa"})),
+            ("Bash", json!({"command": "cat /c/Users/me/.ssh/id_rsa"})),
+            ("Bash", json!({"command": "cat $USERPROFILE/.ssh/id_rsa"})),
+            (
+                "PowerShell",
+                json!({"command": r"Get-Content $env:USERPROFILE\.ssh\id_rsa"}),
+            ),
+            (
+                "PowerShell",
+                json!({"command": r"Get-Content ~\.ssh\id_rsa"}),
+            ),
+            (
+                "PowerShell",
+                json!({"command": r"Set-Location ..\.ssh; Get-Content id_rsa"}),
+            ),
+            (
+                "PowerShell",
+                json!({"command": r"cmd /c type %USERPROFILE%\.ssh\id_rsa"}),
+            ),
+            (
+                "PowerShell",
+                json!({"command": r"cd /d C:\Users\me\.ssh && type id_rsa"}),
+            ),
         ] {
             let v = check(&c, &call(tool, input.clone()));
             assert!(matches!(v, Verdict::Deny(_)), "{input}: {v:?}");

@@ -105,8 +105,65 @@
   "protect": [
     {
       "action": "alert",
+      "except": [],
+      "kinds": [
+        "write",
+        "create",
+        "delete",
+        "rename"
+      ],
+      "name": "Agent and Sentinel settings",
+      "paths": [
+        "~/.config/sentinel/**",
+        "~/.sentinel/**",
+        "~/.claude/settings*.json",
+        "**/.claude/settings*.json",
+        "~/.gemini/settings.json",
+        "**/.gemini/settings.json",
+        "~/.cursor/hooks.json",
+        "**/.cursor/hooks.json",
+        "~/.codex/config.toml",
+        "**/.codex/config.toml"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "kinds": [
+        "write",
+        "create",
+        "delete",
+        "rename"
+      ],
+      "name": "Persistence",
+      "paths": [
+        "~/.bashrc",
+        "~/.bash_profile",
+        "~/.bash_login",
+        "~/.profile",
+        "~/.zshrc",
+        "~/.zshenv",
+        "~/.zprofile",
+        "~/.config/fish/**",
+        "~/.ssh/config",
+        "~/.ssh/authorized_keys",
+        "~/Documents/PowerShell/**",
+        "~/Documents/WindowsPowerShell/**",
+        "~/Library/LaunchAgents/**",
+        "/Library/LaunchAgents/**",
+        "/Library/LaunchDaemons/**",
+        "~/.config/systemd/user/**",
+        "~/.config/autostart/**",
+        "~/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/**",
+        "**/.git/hooks/**"
+      ]
+    },
+    {
+      "action": "alert",
       "except": [
-        "~/.ssh/known_hosts"
+        "~/.ssh/known_hosts*",
+        "~/.ssh/config",
+        "~/.ssh/*.pub"
       ],
       "name": "SSH keys",
       "paths": [
@@ -140,7 +197,13 @@
     },
     {
       "action": "alert",
-      "except": [],
+      "except": [
+        "**/node_modules/**",
+        "**/site-packages/**",
+        "**/cacert.pem",
+        "**/ca-bundle*.pem",
+        "**/*.pub"
+      ],
       "name": "Private keys",
       "paths": [
         "**/*.pem",

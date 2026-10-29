@@ -76,7 +76,7 @@ It runs on your machine only. Nothing is uploaded.
 |---|---|---|---|
 | macOS | `sudo eslogger exec fork exit open create rename unlink readdir truncate clone copyfile link exchangedata` | No | Root + Full Disk Access. JSON is not a stable API; the parser reads only what it needs and counts lines it can't parse. The exec `env` array is never read. A clone, copyfile or hard link counts as reading its source (`cp -c` opens nothing). eslogger runs in its own process group (it hides its own group's events), and a gap in `global_seq_num` is reported as dropped events. |
 | Linux | `fanotify`, `FAN_MARK_FILESYSTEM` on each local filesystem | Yes, for `block` rules (`FAN_OPEN_PERM`) | Execs are permission events so the parent pid is read before the program runs. Kernels without `CONFIG_FANOTIFY_ACCESS_PERMISSIONS` (e.g. Docker Desktop) fall back to notify-only. Linux reports no forks, so the first time a process appears its unseen ancestors are reported as forks (subshells never exec); a pid whose `/proc` start time changed is a new process. The event queue is unlimited, reads stay within the open-file limit, and new mounts are marked as they appear. Creates, deletes and renames are not reported yet (need `FAN_REPORT_DFID_NAME`). |
-| Windows | ETW: Microsoft-Windows-Kernel-Process and Kernel-File | No | Administrator. Kernel device paths mapped to drive letters, reported with `/`. Untested on real Windows so far (compiles and lints only). |
+| Windows | ETW: Microsoft-Windows-Kernel-Process and Kernel-File | No | Administrator (an elevated token). Kernel device paths mapped to drive letters, reported with `/`, the startup snapshot too. ETW sessions left by a Sentinel that was killed are stopped at start (`logman query -ets`, then each `Sentinel-<pid>` whose pid is gone). Untested on real Windows so far (compiles and lints only). |
 
 ### Agent detection
 An exec whose executable path, `argv[0]` basename or interpreter script
@@ -92,11 +92,22 @@ keychains, browser profiles, OS credential stores) plus
 `~/.config/sentinel/config.toml`. The strictest matching rule wins
 (block > pause > alert). `~` is the invoking user's home, also under `sudo`.
 
+A rule can list `kinds` (`["write", "create", "delete", "rename"]`); it then
+only counts those kinds of access, empty meaning all. Two built-ins do that:
+"Agent and Sentinel settings" (the files that hold Sentinel's config and the
+agents' hooks) and "Persistence" (shell startup files, `authorized_keys`,
+launch agents, systemd user units, the Startup folder, git hooks). A rename's
+destination is checked as a create. The page's "which rule covers this" ignores
+kinds. The hook takes a tool's paths as writes when its name says it writes
+(`Write`, `Edit`, `replace`, ...) and a shell command's as reads.
+
 `preset = "strict"` raises the actions of the "SSH keys", "Environment files",
-"Private keys" and "Cloud credentials" built-ins from alert to pause (rules in
-the config file keep their own) and makes "Downloaded code run" a pause. With
+"Private keys" and "Cloud credentials" built-ins from alert to pause, "Persistence"
+to pause and "Agent and Sentinel settings" to block (rules in the config file
+keep their own), and makes "Downloaded code run" a pause. With
 `replace_defaults` there are no built-ins to raise, so it only affects that
-rule.
+rule. Write-only `block` rules aren't sandbox paths for `sentinel run`, whose
+denies stop reads too.
 
 ### Downloaded code
 Fetching code and running it straight away is how a tampered model's single
@@ -258,7 +269,8 @@ across all of them needs its own record: the **ledger** (`ledger.rs`).
 On a `pause` (or, where refusing isn't possible, `block`) hit the engine asks
 for a freeze; the hub stops every live process in the session (SIGSTOP on Unix,
 thread suspension on Windows). Children reported after the freeze are stopped
-too. Resume / Stop come from the web UI; requests from a process inside a
+too, each pid once: Windows counts suspends, so a pid suspended twice would
+stay frozen after one resume. Resume / Stop come from the web UI; requests from a process inside a
 watched session, or from a process Sentinel can't identify, are refused. Stop
 only kills processes whose start time still matches (no reused pids). Paused
 sessions are thawed when Sentinel exits (Ctrl-C, SIGTERM, SIGHUP, panic).
@@ -335,8 +347,13 @@ agent can't ask, so an agent can't switch the checks off.
 - The login cookie is scoped to `127.0.0.1`, so other servers on loopback see
   it too; it can't resume a session from inside a watched one, but it can read
   the API.
-- The Windows source compiles and lints but hasn't run on a real machine; its
-  journal relies on `%ProgramData%` permissions rather than owner-only mode.
+- The Windows source compiles and lints but hasn't run on a real machine.
+  When elevated, `watch` replaces the data folder's inherited permissions with
+  SYSTEM and Administrators only (`icacls`), since `%ProgramData%` lets every
+  user read by default.
+- Write-only rules can't refuse in advance on Linux: an open permission event
+  is taken as a read (the open's flags aren't read), and writes are seen when
+  the file is closed. They pause or alert after the fact like on macOS.
 - A session whose start has rotated out of every kept journal file (about
   1 GB of history) is not restored.
 - "What AI has seen" only knows what the sensors reported: opens, not reads,

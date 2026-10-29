@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
-use sentinel_model::{RuleAction, RuleHit};
+use sentinel_model::{AccessKind, RuleAction, RuleHit};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
@@ -75,12 +75,14 @@ pub enum Preset {
     Strict,
 }
 
-/// Built-in rules that `strict` raises from alert to pause.
-const STRICT_RULES: &[&str] = &[
-    "SSH keys",
-    "Environment files",
-    "Private keys",
-    "Cloud credentials",
+/// Built-in rules that `strict` raises from alert, and to what.
+const STRICT_RULES: &[(&str, RuleAction)] = &[
+    ("SSH keys", RuleAction::Pause),
+    ("Environment files", RuleAction::Pause),
+    ("Private keys", RuleAction::Pause),
+    ("Cloud credentials", RuleAction::Pause),
+    ("Agent and Sentinel settings", RuleAction::Block),
+    ("Persistence", RuleAction::Pause),
 ];
 
 /// A program that starts an AI session.
@@ -104,7 +106,7 @@ impl AgentRule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProtectRule {
     pub name: String,
@@ -114,6 +116,10 @@ pub struct ProtectRule {
     pub except: Vec<String>,
     #[serde(default)]
     pub action: RuleAction,
+    /// Only these kinds of access count (e.g. `["write", "create"]`); empty
+    /// means every kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<AccessKind>,
 }
 
 const INTERPRETERS: &[&str] = &["node", "bun", "deno", "python", "python3", "ruby", "perl"];
@@ -145,12 +151,74 @@ fn protect(name: &str, paths: &[&str], except: &[&str]) -> ProtectRule {
         paths: paths.iter().map(|s| s.to_string()).collect(),
         except: except.iter().map(|s| s.to_string()).collect(),
         action: RuleAction::Alert,
+        kinds: Vec::new(),
     }
 }
 
+/// A rule that only counts changes, not reads.
+fn protect_writes(name: &str, paths: &[&str]) -> ProtectRule {
+    ProtectRule {
+        kinds: vec![
+            AccessKind::Write,
+            AccessKind::Create,
+            AccessKind::Delete,
+            AccessKind::Rename,
+        ],
+        ..protect(name, paths, &[])
+    }
+}
+
+/// All alert; `strict` raises some (see [`STRICT_RULES`]).
 fn default_protect() -> Vec<ProtectRule> {
     vec![
-        protect("SSH keys", &["~/.ssh/**"], &["~/.ssh/known_hosts"]),
+        // An agent that can rewrite its own hook or Sentinel's config can
+        // switch the protection off.
+        protect_writes(
+            "Agent and Sentinel settings",
+            &[
+                "~/.config/sentinel/**",
+                "~/.sentinel/**",
+                "~/.claude/settings*.json",
+                "**/.claude/settings*.json",
+                "~/.gemini/settings.json",
+                "**/.gemini/settings.json",
+                "~/.cursor/hooks.json",
+                "**/.cursor/hooks.json",
+                // Codex keeps its sessions and logs here too; only the
+                // file that holds its hooks.
+                "~/.codex/config.toml",
+                "**/.codex/config.toml",
+            ],
+        ),
+        protect_writes(
+            "Persistence",
+            &[
+                "~/.bashrc",
+                "~/.bash_profile",
+                "~/.bash_login",
+                "~/.profile",
+                "~/.zshrc",
+                "~/.zshenv",
+                "~/.zprofile",
+                "~/.config/fish/**",
+                "~/.ssh/config",
+                "~/.ssh/authorized_keys",
+                "~/Documents/PowerShell/**",
+                "~/Documents/WindowsPowerShell/**",
+                "~/Library/LaunchAgents/**",
+                "/Library/LaunchAgents/**",
+                "/Library/LaunchDaemons/**",
+                "~/.config/systemd/user/**",
+                "~/.config/autostart/**",
+                "~/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/**",
+                "**/.git/hooks/**",
+            ],
+        ),
+        protect(
+            "SSH keys",
+            &["~/.ssh/**"],
+            &["~/.ssh/known_hosts*", "~/.ssh/config", "~/.ssh/*.pub"],
+        ),
         protect(
             "Cloud credentials",
             &[
@@ -177,7 +245,14 @@ fn default_protect() -> Vec<ProtectRule> {
                 "**/id_ed25519",
                 "**/id_ecdsa",
             ],
-            &[],
+            // Certificate bundles that tools read on every run.
+            &[
+                "**/node_modules/**",
+                "**/site-packages/**",
+                "**/cacert.pem",
+                "**/ca-bundle*.pem",
+                "**/*.pub",
+            ],
         ),
         protect(
             "Registry and git tokens",
@@ -311,11 +386,19 @@ struct CompiledAgent {
 struct CompiledProtect {
     name: String,
     action: RuleAction,
+    kinds: Vec<AccessKind>,
     paths: GlobSet,
     except: GlobSet,
     /// The fixed folder or file each pattern starts from (`~/.ssh` for
     /// `~/.ssh/**`); none for patterns that match anywhere (`**/.env`).
     roots: Vec<String>,
+}
+
+impl CompiledProtect {
+    /// Whether the rule applies to `kind` of access.
+    fn counts(&self, kind: AccessKind) -> bool {
+        self.kinds.is_empty() || self.kinds.contains(&kind)
+    }
 }
 
 /// What made a process an agent.
@@ -357,11 +440,10 @@ impl Config {
             (default_agents(), default_protect(), default_ignore())
         };
         if file.preset == Preset::Strict {
-            for rule in protect
-                .iter_mut()
-                .filter(|r| STRICT_RULES.contains(&r.name.as_str()))
-            {
-                rule.action = RuleAction::Pause;
+            for rule in &mut protect {
+                if let Some(&(_, action)) = STRICT_RULES.iter().find(|(n, _)| *n == rule.name) {
+                    rule.action = action;
+                }
             }
         }
         agents.extend(file.agents.iter().cloned());
@@ -401,6 +483,7 @@ impl Config {
                     paths: glob_set(&rule.name, &rule.paths, &home)?,
                     except: glob_set(&rule.name, &rule.except, &home)?,
                     action: rule.action,
+                    kinds: rule.kinds,
                     name: rule.name,
                 })
             })
@@ -452,12 +535,26 @@ impl Config {
         })
     }
 
-    /// The strictest protected rule covering `path` (block, then pause, then
-    /// alert); among equals, the first one listed.
-    pub fn protected(&self, path: &str) -> Option<RuleHit> {
+    /// The strictest protected rule covering `kind` of access to `path`
+    /// (block, then pause, then alert); among equals, the first one listed.
+    pub fn protected(&self, path: &str, kind: AccessKind) -> Option<RuleHit> {
+        self.strictest(path, Some(kind))
+    }
+
+    /// The strictest rule covering `path` for any kind of access: what the
+    /// page shows as protecting it.
+    pub fn covered(&self, path: &str) -> Option<RuleHit> {
+        self.strictest(path, None)
+    }
+
+    fn strictest(&self, path: &str, kind: Option<AccessKind>) -> Option<RuleHit> {
         self.protect
             .iter()
-            .filter(|rule| rule.paths.is_match(path) && !rule.except.is_match(path))
+            .filter(|rule| {
+                kind.is_none_or(|k| rule.counts(k))
+                    && rule.paths.is_match(path)
+                    && !rule.except.is_match(path)
+            })
             .fold(None::<&CompiledProtect>, |best, rule| match best {
                 Some(b) if strictness(b.action) >= strictness(rule.action) => Some(b),
                 _ => Some(rule),
@@ -483,7 +580,10 @@ impl Config {
         let prefix = fold(&format!("{}/", dir.trim_end_matches('/')));
         self.protect
             .iter()
-            .filter(|rule| rule.roots.iter().any(|r| fold(r).starts_with(&prefix)))
+            .filter(|rule| {
+                rule.counts(AccessKind::Read)
+                    && rule.roots.iter().any(|r| fold(r).starts_with(&prefix))
+            })
             .fold(None::<&CompiledProtect>, |best, rule| match best {
                 Some(b) if strictness(b.action) >= strictness(rule.action) => Some(b),
                 _ => Some(rule),
@@ -512,7 +612,9 @@ impl Config {
             .effective
             .protect
             .iter()
-            .filter(|r| r.action == RuleAction::Block)
+            // The sandbox denies reads and writes alike, so a rule that only
+            // guards writes is left to the watcher and hooks.
+            .filter(|r| r.action == RuleAction::Block && r.kinds.is_empty())
             .map(|rule| {
                 let paths = |patterns: &[String]| -> Vec<String> {
                     patterns
@@ -758,7 +860,9 @@ mod tests {
         )
         .unwrap();
         let loaded = Config::load(&path, HOME).unwrap();
-        let hit = loaded.protected("/Users/me/clients/acme").unwrap();
+        let hit = loaded
+            .protected("/Users/me/clients/acme", AccessKind::Read)
+            .unwrap();
         assert_eq!(
             (hit.rule.as_str(), hit.action),
             ("Clients", RuleAction::Pause)
@@ -849,15 +953,22 @@ mod tests {
             "Claude Code"
         );
         assert_eq!(
-            c.protected("C:/Users/me/.ssh/id_ed25519").unwrap().rule,
+            c.protected("C:/Users/me/.ssh/id_ed25519", AccessKind::Read)
+                .unwrap()
+                .rule,
             "SSH keys"
         );
         assert!(c
-            .protected("C:/Users/me/AppData/Roaming/Microsoft/Credentials/ABC")
+            .protected(
+                "C:/Users/me/AppData/Roaming/Microsoft/Credentials/ABC",
+                AccessKind::Read
+            )
             .is_some());
         assert!(c.ignored("C:/Windows/System32/kernel32.dll"));
         if CASE_INSENSITIVE {
-            assert!(c.protected("C:/USERS/ME/.SSH/ID_RSA").is_some());
+            assert!(c
+                .protected("C:/USERS/ME/.SSH/ID_RSA", AccessKind::Read)
+                .is_some());
         }
     }
 
@@ -875,7 +986,7 @@ mod tests {
     #[test]
     fn protected_paths() {
         let c = config();
-        let rule = |p: &str| c.protected(p).map(|h| h.rule);
+        let rule = |p: &str| c.protected(p, AccessKind::Read).map(|h| h.rule);
         assert_eq!(
             rule("/Users/me/.ssh/id_ed25519").as_deref(),
             Some("SSH keys")
@@ -908,9 +1019,13 @@ mod tests {
     fn listing_a_protected_folder_by_its_private_name() {
         let c = config();
         // macOS reports /etc as /private/etc; `dir/**` also covers `dir`.
-        assert!(c.protected("/etc/sudoers.d").is_some());
-        assert!(c.protected("/private/etc/sudoers.d").is_some());
-        assert!(c.protected("/private/etc/sudoers.d/admins").is_some());
+        assert!(c.protected("/etc/sudoers.d", AccessKind::Read).is_some());
+        assert!(c
+            .protected("/private/etc/sudoers.d", AccessKind::Read)
+            .is_some());
+        assert!(c
+            .protected("/private/etc/sudoers.d/admins", AccessKind::Read)
+            .is_some());
     }
 
     #[test]
@@ -945,14 +1060,18 @@ mod tests {
             c.match_agent("/usr/local/bin/my-agent", &[]).unwrap().name,
             "My agent"
         );
-        let hit = c.protected("/Users/me/clients/acme/contract.pdf").unwrap();
+        let hit = c
+            .protected("/Users/me/clients/acme/contract.pdf", AccessKind::Read)
+            .unwrap();
         assert_eq!(
             (hit.rule.as_str(), hit.action),
             ("Client work", RuleAction::Pause)
         );
         assert!(c.ignored("/private/tmp/scratch/x"));
         // Defaults are still there.
-        assert!(c.protected("/Users/me/.ssh/id_rsa").is_some());
+        assert!(c
+            .protected("/Users/me/.ssh/id_rsa", AccessKind::Read)
+            .is_some());
     }
 
     #[test]
@@ -967,11 +1086,15 @@ mod tests {
         )
         .unwrap();
         let c = Config::compile(file, HOME).unwrap();
-        let hit = c.protected("/Users/me/.ssh/id_ed25519").unwrap();
+        let hit = c
+            .protected("/Users/me/.ssh/id_ed25519", AccessKind::Read)
+            .unwrap();
         assert_eq!((hit.rule.as_str(), hit.action), ("Keys", RuleAction::Block));
         // Equal strictness: the first listed (the default) is reported.
         assert_eq!(
-            c.protected("/Users/me/.aws/config").unwrap().rule,
+            c.protected("/Users/me/.aws/config", AccessKind::Read)
+                .unwrap()
+                .rule,
             "Cloud credentials"
         );
     }
@@ -987,14 +1110,16 @@ mod tests {
             "/Users/me/.aws/credentials",
         ] {
             assert_eq!(
-                c.protected(path).unwrap().action,
+                c.protected(path, AccessKind::Read).unwrap().action,
                 RuleAction::Pause,
                 "{path}"
             );
         }
         // The rest stay alerts.
         assert_eq!(
-            c.protected("/Users/me/.npmrc").unwrap().action,
+            c.protected("/Users/me/.npmrc", AccessKind::Read)
+                .unwrap()
+                .action,
             RuleAction::Alert
         );
         assert_eq!(c.download_run_action(), RuleAction::Pause);
@@ -1009,12 +1134,81 @@ mod tests {
         let standard = Config::defaults(HOME).unwrap();
         assert_eq!(
             standard
-                .protected("/Users/me/.ssh/id_ed25519")
+                .protected("/Users/me/.ssh/id_ed25519", AccessKind::Read)
                 .unwrap()
                 .action,
             RuleAction::Alert
         );
         assert_eq!(standard.download_run_action(), RuleAction::Alert);
+    }
+
+    #[test]
+    fn public_keys_and_certificate_bundles_are_not_secrets() {
+        let c = config();
+        let rule = |p: &str| c.protected(p, AccessKind::Read).map(|h| h.rule);
+        assert_eq!(rule("/Users/me/.ssh/id_ed25519.pub"), None);
+        assert_eq!(rule("/Users/me/.ssh/known_hosts"), None);
+        assert_eq!(rule("/Users/me/app/node_modules/x/cert.pem"), None);
+        assert_eq!(
+            rule("/Users/me/app/deploy/server.pem").as_deref(),
+            Some("Private keys")
+        );
+    }
+
+    #[test]
+    fn settings_and_startup_files_guard_writes_only() {
+        let strict: ConfigFile = toml::from_str("preset = \"strict\"").unwrap();
+        let strict = Config::compile(strict, HOME).unwrap();
+        let standard = config();
+        for path in [
+            "/Users/me/.claude/settings.json",
+            "/Users/me/code/app/.claude/settings.local.json",
+            "/Users/me/.config/sentinel/config.toml",
+            "/Users/me/.codex/config.toml",
+            "/Users/me/.cursor/hooks.json",
+        ] {
+            assert_eq!(standard.protected(path, AccessKind::Read), None, "{path}");
+            for kind in [AccessKind::Write, AccessKind::Create, AccessKind::Delete] {
+                let hit = |c: &Config| {
+                    let h = c.protected(path, kind).unwrap();
+                    (h.rule, h.action)
+                };
+                let name = "Agent and Sentinel settings".to_string();
+                assert_eq!(hit(&standard), (name.clone(), RuleAction::Alert), "{path}");
+                assert_eq!(hit(&strict), (name, RuleAction::Block), "{path}");
+            }
+            // The page still says what covers it.
+            assert!(standard.covered(path).is_some(), "{path}");
+        }
+        // Codex's own sessions are its business.
+        assert_eq!(
+            standard.protected("/Users/me/.codex/sessions/x.jsonl", AccessKind::Write),
+            None
+        );
+        for path in ["/Users/me/.zshrc", "/Users/me/app/.git/hooks/pre-commit"] {
+            assert_eq!(standard.protected(path, AccessKind::Read), None, "{path}");
+            let hit = strict.protected(path, AccessKind::Write).unwrap();
+            assert_eq!(
+                (hit.rule.as_str(), hit.action),
+                ("Persistence", RuleAction::Pause),
+                "{path}"
+            );
+        }
+        // Write-only rules don't become sandbox denies, which stop reads too.
+        assert_eq!(strict.block_paths(), BlockPaths::default());
+        // Nor do they count for a recursive read of the folder above.
+        assert_eq!(standard.protected_inside("/Users/me/.cursor"), None);
+    }
+
+    #[test]
+    fn authorized_keys_is_persistence_when_written() {
+        let rule = |k| {
+            config()
+                .protected("/Users/me/.ssh/authorized_keys", k)
+                .map(|h| h.rule)
+        };
+        assert_eq!(rule(AccessKind::Write).as_deref(), Some("Persistence"));
+        assert_eq!(rule(AccessKind::Read).as_deref(), Some("SSH keys"));
     }
 
     #[test]
@@ -1030,14 +1224,18 @@ mod tests {
         )
         .unwrap();
         let c = Config::compile(file, HOME).unwrap();
-        let hit = c.protected("/Users/me/.ssh/id_ed25519").unwrap();
+        let hit = c
+            .protected("/Users/me/.ssh/id_ed25519", AccessKind::Read)
+            .unwrap();
         assert_eq!((hit.rule.as_str(), hit.action), ("Keys", RuleAction::Block));
 
         // With no built-in rules, strict only changes downloaded code.
         let file: ConfigFile =
             toml::from_str("preset = \"strict\"\nreplace_defaults = true").unwrap();
         let c = Config::compile(file, HOME).unwrap();
-        assert!(c.protected("/Users/me/.ssh/id_ed25519").is_none());
+        assert!(c
+            .protected("/Users/me/.ssh/id_ed25519", AccessKind::Read)
+            .is_none());
         assert_eq!(c.download_run_action(), RuleAction::Pause);
         assert!(toml::from_str::<ConfigFile>("preset = \"loose\"").is_err());
     }
@@ -1123,7 +1321,9 @@ mod tests {
             HOME,
         )
         .unwrap();
-        assert!(c.protected("/Users/me/.ssh/id_rsa").is_none());
+        assert!(c
+            .protected("/Users/me/.ssh/id_rsa", AccessKind::Read)
+            .is_none());
         assert!(toml::from_str::<ConfigFile>("unknown_key = 1").is_err());
         let bad = ConfigFile {
             ignore: vec!["a[".into()],
@@ -1164,13 +1364,20 @@ mod tests {
                 // And the rule really covers the path, and not its neighbours.
                 let config = Config::compile(file, HOME).unwrap();
                 let hit = config
-                    .protected(path)
+                    .protected(path, AccessKind::Read)
                     .unwrap_or_else(|| panic!("{snippet}"));
                 assert_eq!(hit.action, action);
                 if is_dir {
-                    assert!(config.protected(&format!("{path}/inside/x.txt")).is_some());
+                    assert!(config
+                        .protected(&format!("{path}/inside/x.txt"), AccessKind::Read)
+                        .is_some());
                 } else {
-                    assert!(config.protected(&format!("{path}x")).is_none(), "{snippet}");
+                    assert!(
+                        config
+                            .protected(&format!("{path}x"), AccessKind::Read)
+                            .is_none(),
+                        "{snippet}"
+                    );
                 }
             }
         }

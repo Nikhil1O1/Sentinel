@@ -15,6 +15,7 @@ pub fn config_file() -> ConfigFile {
             paths: vec!["~/clients/**".into()],
             except: vec![],
             action: RuleAction::Pause,
+            kinds: vec![],
         }],
         ..Default::default()
     }

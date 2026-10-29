@@ -685,6 +685,7 @@ mod tests {
                 name: "x".into(),
                 paths: vec!["/x/**".into()],
                 except: vec![],
+                kinds: vec![],
                 action: RuleAction::Alert,
             }],
             ..Default::default()
