@@ -268,7 +268,9 @@ across all of them needs its own record: the **ledger** (`ledger.rs`).
 ### Pausing
 On a `pause` (or, where refusing isn't possible, `block`) hit the engine asks
 for a freeze; the hub stops every live process in the session (SIGSTOP on Unix,
-thread suspension on Windows). Children reported after the freeze are stopped
+thread suspension on Windows). On Linux with permission events the session is
+stopped before the open is answered, so the process that opened the file is
+frozen before it reads any of it. Children reported after the freeze are stopped
 too, each pid once: Windows counts suspends, so a pid suspended twice would
 stay frozen after one resume. Resume / Stop come from the web UI; requests from a process inside a
 watched session, or from a process Sentinel can't identify, are refused. Stop

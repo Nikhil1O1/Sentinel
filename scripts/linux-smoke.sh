@@ -124,7 +124,7 @@ check "the agent got past the pause" 'grep -q after-pause /tmp/agent.log'
 check "the block rule refused the agent the secret" 'grep -q "exit=1" /tmp/agent.log && ! grep -q "top secret" /tmp/agent.log'
 echo "== checks"
 python3 - "$SECRET" <<'PY'
-import json, sys, urllib.request
+import json, sys, time, urllib.request
 
 cookie = sys.argv[1]
 fails = 0
@@ -158,7 +158,13 @@ if "Fake agent" in sessions:
           paths.get("/root/secret/key", {}).get("protected") == "Secrets" and paths["/root/secret/key"].get("refused") is True)
     check("the pause rule is named", paths.get("/srv/clients/acme/terms.md", {}).get("protected") == "Clients")
 if "Threaded agent" in sessions:
-    check("the threaded agent ended on its own", sessions["Threaded agent"]["ended_at"] is not None)
+    # Exits without a file event are found by a sweep every 2 seconds.
+    for _ in range(20):
+        ended = {s["agent"]: s for s in get("/api/sessions")}["Threaded agent"]["ended_at"]
+        if ended is not None:
+            break
+        time.sleep(0.5)
+    check("the threaded agent ended on its own", ended is not None)
 sys.exit(1 if fails else 0)
 PY
 [ $? -eq 0 ] || FAILS=$((FAILS + 1))

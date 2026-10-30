@@ -404,7 +404,11 @@ impl Hub {
     }
 
     /// Decide an access before it happens (Linux): refuse it when a process
-    /// in a watched session opens a path under a `block` rule.
+    /// in a watched session opens a path under a `block` rule. Under a
+    /// `pause` rule the session is stopped before the open is answered, so
+    /// the open returns into a frozen process instead of one that has read
+    /// the file and moved on; the engine records the pause when the event
+    /// arrives, and finds those pids already frozen.
     pub fn gate(&self, event: &SensorEvent) -> bool {
         let SensorEvent::File {
             pid,
@@ -417,17 +421,28 @@ impl Hub {
             return true;
         };
         let engine = self.engine();
-        if engine
-            .session_of(*pid)
-            .or_else(|| engine.session_of(*ppid))
-            .is_none()
-        {
+        let Some(id) = engine.session_of(*pid).or_else(|| engine.session_of(*ppid)) else {
             return true;
+        };
+        match engine.config().protected(path, *kind).map(|hit| hit.action) {
+            Some(RuleAction::Block) => false,
+            Some(RuleAction::Pause) if self.freeze_enabled => {
+                if let Some(s) = engine.session(&id).filter(|s| s.paused.is_none()) {
+                    let pids: BTreeSet<i32> = s
+                        .live_processes()
+                        .into_iter()
+                        .filter(|p| same_process(p.pid, p.started_at))
+                        .map(|p| p.pid)
+                        .chain([*pid])
+                        .collect();
+                    let pids: Vec<i32> = pids.into_iter().collect();
+                    // A failure is reported by the engine's own freeze.
+                    let _ = self.stop(id, &pids);
+                }
+                true
+            }
+            _ => true,
         }
-        engine
-            .config()
-            .protected(path, *kind)
-            .is_none_or(|hit| hit.action != RuleAction::Block)
     }
 
     /// Thaw (or kill) a paused session. With `paused_at`, only if it is still
@@ -827,6 +842,37 @@ mod tests {
         assert!(!h.gate(&open(500)));
         assert!(h.gate(&open(600)), "not an agent process");
     }
+    #[cfg(unix)]
+    #[test]
+    fn a_pause_hit_is_frozen_before_the_open_is_answered() {
+        let mut agent = sleeper();
+        let a = agent.id() as i32;
+        let h = hub(true);
+        h.handle(&exec(a, 1, "/usr/local/bin/claude"));
+        let open = SensorEvent::File {
+            ts: now_ms(),
+            pid: a,
+            ppid: 1,
+            executable: String::new(),
+            kind: AccessKind::Read,
+            path: "/clients/x".into(),
+            to_path: None,
+            is_dir: false,
+            refused: false,
+            size: None,
+        };
+        assert!(h.gate(&open), "a pause rule lets the open through");
+        assert!(stopped_within(a, Duration::from_secs(2)));
+        // The event that follows records the pause without stopping again.
+        h.handle(&open);
+        let id = h.engine().sessions().next().unwrap().info.id;
+        assert!(h.engine().session(&id).unwrap().paused.is_some());
+        assert_eq!(h.release(&id, false, None).unwrap(), Released::Yes);
+        assert!(!state_of(a).starts_with('T'), "resumed");
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+    }
+
     #[cfg(unix)]
     /// The one-letter process state from `ps`, e.g. "T" for stopped.
     fn state_of(pid: i32) -> String {
