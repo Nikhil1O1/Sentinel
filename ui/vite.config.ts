@@ -1,6 +1,7 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import path from "node:path";
 
 // Built files are embedded in the `sentinel` binary and served from its root.
 // In dev, API calls go to a running `sentinel` (e.g. `sentinel demo`).
@@ -12,6 +13,7 @@ const toSentinel = { target: sentinel, changeOrigin: true, headers: { origin: se
 export default defineConfig({
   base: "/",
   plugins: [react(), tailwindcss()],
+  resolve: { alias: { "@": path.resolve(import.meta.dirname, "src") } },
   server: {
     port: 5173,
     strictPort: true,

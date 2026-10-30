@@ -138,7 +138,7 @@ export function SeenTree({
       tabIndex={0}
       aria-activedescendant={at >= 0 ? `seen-row-${at}` : undefined}
       onKeyDown={onKeyDown}
-      className="min-h-0 flex-1 overflow-auto px-1 py-1 outline-none focus-visible:ring-2 focus-visible:ring-zinc-900 focus-visible:ring-inset dark:focus-visible:ring-white"
+      className="min-h-0 flex-1 overflow-auto px-1 py-1 outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset"
     >
       <div className="relative" style={{ height: rows.length * ROW_HEIGHT }}>
         {rows.slice(start, end).map((row, k) => {
@@ -202,7 +202,7 @@ const TreeItem = memo(function TreeItem({
         onSelect(node.path);
         if (node.is_dir) onOpen(node.path);
       }}
-      className={`absolute inset-x-0 flex cursor-default items-center gap-1.5 rounded-md pr-2 ${selected ? "bg-zinc-200/80 dark:bg-zinc-700/60" : shown ? "bg-zinc-100 dark:bg-zinc-800/60" : "hover:bg-zinc-100 dark:hover:bg-zinc-800/40"}`}
+      className={`absolute inset-x-0 flex cursor-default items-center gap-1.5 rounded-md pr-2 ${selected ? "bg-accent text-accent-foreground" : shown ? "bg-accent/60" : "hover:bg-accent/50"}`}
       style={{ top, height: ROW_HEIGHT, paddingLeft: depth * 14 + 4 }}
     >
       {expandable ? (

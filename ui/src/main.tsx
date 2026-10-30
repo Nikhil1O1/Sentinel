@@ -1,22 +1,19 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import "./index.css";
 
-// Follow the OS theme unless ?theme=light|dark is given.
-const forced = new URLSearchParams(location.search).get("theme");
-const media = window.matchMedia("(prefers-color-scheme: dark)");
-const apply = () => {
-  const dark = forced ? forced === "dark" : media.matches;
-  document.documentElement.classList.toggle("dark", dark);
-  // Scrollbars and native inputs follow the theme too.
-  document.documentElement.style.colorScheme = dark ? "dark" : "light";
-};
-apply();
-media.addEventListener("change", apply);
+// Dark unless ?theme=light is given.
+const dark = new URLSearchParams(location.search).get("theme") !== "light";
+document.documentElement.classList.toggle("dark", dark);
+// Scrollbars and native inputs follow the theme too.
+document.documentElement.style.colorScheme = dark ? "dark" : "light";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <TooltipProvider delayDuration={300}>
+      <App />
+    </TooltipProvider>
   </StrictMode>,
 );

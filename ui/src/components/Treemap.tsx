@@ -129,7 +129,7 @@ export function Treemap({
   }, [root.path]);
 
   return (
-    <div ref={wrap} className="relative min-h-0 flex-1 overflow-hidden bg-zinc-50 dark:bg-zinc-900/40" onMouseLeave={() => setHover(null)}>
+    <div ref={wrap} className="relative min-h-0 flex-1 overflow-hidden bg-zinc-50 dark:bg-zinc-950" onMouseLeave={() => setHover(null)}>
       {top && (
         <div role="group" aria-label="Treemap of what AI has seen here" onKeyDown={onKeyDown} className="absolute inset-0">
           {blocks.slice(1).map((b) => (
@@ -210,7 +210,7 @@ function BlockView({
     ? "border border-zinc-300 bg-zinc-100/50 dark:border-zinc-700 dark:bg-zinc-800/30"
     : node.is_dir
       ? `border border-dashed border-zinc-400/60 ${meta ? meta.block : "bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"} opacity-90`
-      : `ring-1 ring-white/40 ring-inset dark:ring-black/30 ${meta ? meta.block : "bg-stone-300 text-stone-700"} ${gone ? "opacity-60" : ""}`;
+      : `ring-1 ring-black/50 ring-inset ${meta ? meta.block : "bg-stone-300 text-stone-700"} ${gone ? "opacity-60" : ""}`;
 
   return (
     <button
@@ -226,7 +226,7 @@ function BlockView({
       onClick={() => onSelect(node.path)}
       onDoubleClick={() => node.is_dir && onOpen(node.path)}
       onMouseMove={showTip(node)}
-      className={`absolute flex flex-col items-stretch justify-start overflow-hidden rounded-[3px] text-left ${frame} ${selected ? "z-20 outline-2 -outline-offset-2 outline-zinc-900 dark:outline-white" : ""}`}
+      className={`absolute flex flex-col items-stretch justify-start overflow-hidden rounded-sm text-left ${frame} ${selected ? "z-20 outline-2 -outline-offset-2 outline-zinc-900 dark:outline-white" : ""}`}
       style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h, boxShadow: ringed ? PROTECTED_RING : undefined }}
     >
       {open ? (

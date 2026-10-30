@@ -1,10 +1,17 @@
-import { ArrowUp, FolderTree, Loader2, Search, ShieldCheck, X } from "lucide-react";
+import { ArrowUp, FolderTree, Loader2, ShieldCheck, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, NotFound, type Category, type SeenNode, type SeenResponse, type SessionSummary, type Status } from "../lib/api";
 import { bytes, count, n, tildify, when } from "../lib/format";
 import { seenHash } from "../lib/route";
 import { chain, crumbName, DEFAULT_FILTERS, dominant, findNode, isWithin, parentOf, seenQuery, treeRoot, treeRows, WINDOWS, type Only, type SeenFilters } from "../lib/seen";
 import { CATEGORY_META } from "../components/categories";
+import { Button } from "@/components/ui/button";
+import { Breadcrumb as Crumbs, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Toggle } from "@/components/ui/toggle";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { SeenDetail } from "../components/SeenDetail";
 import { SeenTree } from "../components/SeenTree";
 import { Treemap } from "../components/Treemap";
@@ -178,32 +185,45 @@ export function SeenView({
     <div className="flex h-full min-w-0 flex-1 flex-col">
       <header className="border-b border-zinc-200 px-6 pt-5 pb-3 dark:border-zinc-800">
         <div className="flex flex-wrap items-baseline gap-x-3">
-          <h1 className="text-[17px] font-semibold tracking-tight">What AI has seen</h1>
+          <h1 className="text-xl font-semibold tracking-tight">What AI has seen</h1>
           <p className="text-zinc-500">Every file and folder an AI tool touched on this machine, across all sessions.</p>
         </div>
+        <dl className="mt-4 grid grid-cols-2 overflow-hidden rounded-lg border border-zinc-200 sm:grid-cols-4 dark:border-zinc-800">
+          <Figure label="Files seen" value={mapNode ? n(mapNode.files) : "–"} />
+          <Figure label="Data read or written" value={mapNode ? (mapNode.bytes > 0 ? bytes(mapNode.bytes) : "–") : "–"} />
+          <Figure label="Protected hits" value={mapNode ? n(mapNode.hit) : "–"} alert={(mapNode?.hit ?? 0) > 0} />
+          <Figure label="AI tools" value={response ? n(response.agents.length) : "–"} />
+        </dl>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <Segmented label="Block size" value={size} onChange={(v) => set({ size: v })} options={[{ id: "files", label: "Files" }, { id: "bytes", label: "Bytes", disabled: !canSize || !hasSizes, help: canSize ? (hasSizes ? "Size blocks by how much data" : "No sizes were recorded for this") : "Sizes aren't recorded on Windows" }]} />
-          <label className="flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2 py-1 text-[12px] focus-within:ring-2 focus-within:ring-zinc-900 dark:border-zinc-700 dark:focus-within:ring-white">
-            <span className="sr-only">AI tool</span>
-            <select value={filters.agent ?? ""} onChange={(e) => set({ agent: e.target.value || null })} className="bg-transparent outline-none">
-              <option value="">All AI tools</option>
-              {response?.agents.map((a) => <option key={a}>{a}</option>)}
-              {filters.agent && !response?.agents.includes(filters.agent) && <option>{filters.agent}</option>}
-            </select>
-          </label>
+          <Select value={filters.agent ?? "all"} onValueChange={(v) => set({ agent: v === "all" ? null : v })}>
+            <SelectTrigger size="sm" aria-label="AI tool" className="w-[150px] text-[12px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All AI tools</SelectItem>
+              {response?.agents.map((a) => <SelectItem key={a} value={a}>{a}</SelectItem>)}
+              {filters.agent && !response?.agents.includes(filters.agent) && <SelectItem value={filters.agent}>{filters.agent}</SelectItem>}
+            </SelectContent>
+          </Select>
           <Segmented label="When" value={filters.window} onChange={(v) => set({ window: v })} options={WINDOWS} />
           <Segmented label="What was done" value={filters.only} onChange={(v) => set({ only: v })} options={ONLY} />
-          <button type="button" aria-pressed={filters.outside} title="Only what is outside the folder each AI tool was started in" onClick={() => set({ outside: !filters.outside })} className={`rounded-lg border px-2.5 py-1 text-[12px] ${filters.outside ? "border-zinc-900 bg-zinc-900 text-white dark:border-white dark:bg-white dark:text-zinc-900" : "border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"}`}>
-            Outside the project
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Toggle variant="outline" size="sm" pressed={filters.outside} onPressedChange={(on) => set({ outside: on })} className="text-[12px]">
+                Outside the project
+              </Toggle>
+            </TooltipTrigger>
+            <TooltipContent>Only what is outside the folder each AI tool was started in</TooltipContent>
+          </Tooltip>
           <PathSearch filters={filters} now={now} home={home} onError={onError} onPick={(hit) => {
             setSelected(hit.is_dir ? null : hit.path);
             location.hash = seenHash(hit.is_dir ? hit.path : (parentOf(hit.path) ?? "/"));
           }} />
           {filtered && (
-            <button type="button" onClick={() => onFilters({ ...DEFAULT_FILTERS, size: filters.size })} className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-zinc-500 hover:text-zinc-900 dark:hover:text-white">
-              <X className="size-3.5" aria-hidden="true" /> Clear filters
-            </button>
+            <Button type="button" variant="ghost" size="sm" onClick={() => onFilters({ ...DEFAULT_FILTERS, size: filters.size })} className="text-[12px] text-muted-foreground">
+              <X aria-hidden="true" /> Clear filters
+            </Button>
           )}
         </div>
       </header>
@@ -235,6 +255,16 @@ export function SeenView({
           </div>
         </section>
       </div>
+    </div>
+  );
+}
+
+/** One cell of the numbers strip above the explorer. */
+function Figure({ label, value, alert }: { label: string; value: string; alert?: boolean }) {
+  return (
+    <div className="border-zinc-200 px-4 py-2.5 max-sm:odd:border-r max-sm:nth-[n+3]:border-t sm:border-r sm:last:border-r-0 dark:border-zinc-800">
+      <dd className={`text-2xl leading-8 font-semibold tracking-tight tabular-nums ${alert ? "text-rose-500" : ""}`}>{value}</dd>
+      <dt className="text-[12px] text-zinc-500">{label}</dt>
     </div>
   );
 }
@@ -290,20 +320,33 @@ function Breadcrumb({ focus, home, onOpen, onUp }: { focus: string; home: string
   const insideHome = home !== null && isWithin(focus, home);
   const crumbs = chain(focus).filter((p) => !insideHome || isWithin(p, home));
   return (
-    <nav aria-label="Folder" className="flex items-center gap-1 border-b border-zinc-200 px-3 py-1.5 text-[12px] dark:border-zinc-800">
-      <button type="button" onClick={onUp} disabled={parentOf(focus) === null} aria-label="Up one folder" className="grid size-6 shrink-0 place-items-center rounded-md text-zinc-500 hover:bg-zinc-100 disabled:opacity-30 dark:hover:bg-zinc-800">
-        <ArrowUp className="size-3.5" aria-hidden="true" />
-      </button>
-      <ol className="flex min-w-0 flex-1 items-center overflow-x-auto whitespace-nowrap">
-        {crumbs.map((p, i) => (
-          <li key={p} className="flex items-center">
-            {i > 0 && <span className="px-0.5 text-zinc-300 dark:text-zinc-600" aria-hidden="true">/</span>}
-            <button type="button" aria-current={p === focus ? "page" : undefined} onClick={() => onOpen(p)} className={`rounded px-1 py-0.5 hover:bg-zinc-100 dark:hover:bg-zinc-800 ${p === focus ? "font-semibold" : "text-zinc-500"}`}>
-              {p === home ? tildify(p, home) : crumbName(p)}
-            </button>
-          </li>
-        ))}
-      </ol>
+    <nav aria-label="Folder" className="flex items-center gap-1 border-b px-3 py-1.5 text-[12px]">
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button type="button" variant="ghost" size="icon-sm" onClick={onUp} disabled={parentOf(focus) === null} aria-label="Up one folder">
+            <ArrowUp aria-hidden="true" />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>Up one folder</TooltipContent>
+      </Tooltip>
+      <Crumbs className="min-w-0 flex-1 overflow-x-auto">
+        <BreadcrumbList className="flex-nowrap gap-0.5 text-[12px] whitespace-nowrap sm:gap-1">
+          {crumbs.map((p, i) => (
+            <BreadcrumbItem key={p} className="gap-0.5 sm:gap-1">
+              {i > 0 && <BreadcrumbSeparator />}
+              {p === focus ? (
+                <BreadcrumbPage>{p === home ? tildify(p, home) : crumbName(p)}</BreadcrumbPage>
+              ) : (
+                <BreadcrumbLink asChild>
+                  <button type="button" onClick={() => onOpen(p)}>
+                    {p === home ? tildify(p, home) : crumbName(p)}
+                  </button>
+                </BreadcrumbLink>
+              )}
+            </BreadcrumbItem>
+          ))}
+        </BreadcrumbList>
+      </Crumbs>
     </nav>
   );
 }
@@ -332,17 +375,11 @@ function Legend({ node, size, active, onToggle, onAll }: { node: SeenNode | null
 function Chip({ category, on, dim, label, text, onClick }: { category: Category; on: boolean; dim: boolean; label: string; text: string; onClick: () => void }) {
   const m = CATEGORY_META[category];
   return (
-    <button
-      type="button"
-      aria-pressed={on}
-      title={`${m.description}: ${label}`}
-      onClick={onClick}
-      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 ${on ? "border-zinc-900 bg-zinc-100 dark:border-white dark:bg-zinc-800" : "border-zinc-200 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"} ${dim ? "opacity-50" : ""}`}
-    >
-      <span className={`size-2.5 rounded-sm ${m.dot}`} aria-hidden="true" />
+    <Toggle variant="outline" size="sm" pressed={on} onPressedChange={onClick} title={`${m.description}: ${label}`} className={`h-6 min-w-0 gap-1.5 px-2 text-[12px] ${dim ? "opacity-50" : ""}`}>
+      <span className={`size-2 rounded-full ${m.dot}`} aria-hidden="true" />
       {m.label}
-      <span className="text-zinc-500 tabular-nums">{text}</span>
-    </button>
+      <span className="text-muted-foreground tabular-nums">{text}</span>
+    </Toggle>
   );
 }
 
@@ -364,16 +401,16 @@ function StatusBar({ response }: { response: SeenResponse | null }) {
   );
 }
 
-/** A group of exclusive choices, drawn like a tab strip. */
+/** A group of exclusive choices. */
 function Segmented<T extends string>({ label, value, onChange, options }: { label: string; value: T; onChange: (v: T) => void; options: { id: T; label: string; disabled?: boolean; help?: string }[] }) {
   return (
-    <div role="radiogroup" aria-label={label} className="flex rounded-lg bg-zinc-100 p-0.5 text-[12px] dark:bg-zinc-800">
+    <ToggleGroup type="single" variant="outline" size="sm" aria-label={label} value={value} onValueChange={(v) => v && onChange(v as T)}>
       {options.map((o) => (
-        <button key={o.id} type="button" role="radio" aria-checked={value === o.id} disabled={o.disabled} title={o.help} onClick={() => onChange(o.id)} className={`rounded-md px-2.5 py-1 disabled:opacity-40 ${value === o.id ? "bg-white font-medium shadow-sm dark:bg-zinc-700" : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"}`}>
+        <ToggleGroupItem key={o.id} value={o.id} disabled={o.disabled} title={o.help} className="px-2.5 text-[12px]">
           {o.label}
-        </button>
+        </ToggleGroupItem>
       ))}
-    </div>
+    </ToggleGroup>
   );
 }
 
@@ -403,54 +440,43 @@ function PathSearch({ filters, now, home, onError, onPick }: { filters: SeenFilt
   }, [query, onError]);
 
   return (
-    <div className="relative min-w-40 flex-1" onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && setOpenList(false)}>
-      <label className="flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2 py-1 focus-within:ring-2 focus-within:ring-zinc-900 dark:border-zinc-700 dark:focus-within:ring-white">
-        <Search className="size-3.5 text-zinc-400" aria-hidden="true" />
-        <input
-          type="search"
-          value={q}
-          onChange={(e) => {
-            setQ(e.target.value);
-            setOpenList(true);
-          }}
-          onFocus={() => setOpenList(true)}
-          onKeyDown={(e) => e.key === "Escape" && setOpenList(false)}
-          aria-label="Find a file or folder by name"
-          placeholder="Find a file or folder…"
-          spellCheck={false}
-          autoComplete="off"
-          className="w-full bg-transparent text-[12px] outline-none placeholder:text-zinc-400"
-        />
-      </label>
-      {openList && query && (
-        <ul role="listbox" aria-label="Matches" className="absolute top-full right-0 left-0 z-40 mt-1 max-h-72 overflow-y-auto rounded-lg border border-zinc-200 bg-white p-1 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-          {hits === null && <li className="px-2 py-1.5 text-zinc-400">Searching…</li>}
-          {hits?.length === 0 && <li className="px-2 py-1.5 text-zinc-400">Nothing by that name.</li>}
-          {hits?.map((h) => {
-            const cat = dominant(h);
-            const Icon = cat ? CATEGORY_META[cat].icon : FolderTree;
-            return (
-              <li key={h.path} role="option" aria-selected={false}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpenList(false);
-                    onPick(h);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                >
-                  <Icon className="size-4 shrink-0 text-zinc-400" aria-hidden="true" />
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">{h.name}</span>
-                    <span className="block truncate font-mono text-[11px] text-zinc-400">{tildify(h.path, home)}</span>
-                  </span>
-                  {h.last_ts > 0 && <span className="shrink-0 text-[11px] text-zinc-400">{when(h.last_ts)}</span>}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+    <div className="relative min-w-48 flex-1" onBlur={(e) => !e.currentTarget.contains(e.relatedTarget) && setOpenList(false)}>
+      <Command shouldFilter={false} className="h-auto overflow-visible rounded-md border bg-transparent">
+        <CommandInput value={q} onValueChange={(v) => { setQ(v); setOpenList(true); }} onFocus={() => setOpenList(true)} onKeyDown={(e) => e.key === "Escape" && setOpenList(false)} aria-label="Find a file or folder by name" placeholder="Find a file or folder…" spellCheck={false} autoComplete="off" wrapperClassName="h-7 border-b-0" className="h-7 text-[12px]" />
+        {openList && query && (
+          <div className="absolute top-full right-0 left-0 z-40 mt-1 rounded-md border bg-popover shadow-md">
+            <CommandList className="max-h-72">
+              {hits === null && <div className="px-2 py-3 text-center text-muted-foreground">Searching…</div>}
+              {hits?.length === 0 && <CommandEmpty>Nothing by that name.</CommandEmpty>}
+              {hits && hits.length > 0 && (
+                <CommandGroup>
+                  {hits.map((h) => {
+                    const cat = dominant(h);
+                    const Icon = cat ? CATEGORY_META[cat].icon : FolderTree;
+                    return (
+                      <CommandItem
+                        key={h.path}
+                        value={h.path}
+                        onSelect={() => {
+                          setOpenList(false);
+                          onPick(h);
+                        }}
+                      >
+                        <Icon aria-hidden="true" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate font-medium">{h.name}</span>
+                          <span className="block truncate font-mono text-[11px] text-muted-foreground">{tildify(h.path, home)}</span>
+                        </span>
+                        {h.last_ts > 0 && <span className="shrink-0 text-[11px] text-muted-foreground">{when(h.last_ts)}</span>}
+                      </CommandItem>
+                    );
+                  })}
+                </CommandGroup>
+              )}
+            </CommandList>
+          </div>
+        )}
+      </Command>
     </div>
   );
 }

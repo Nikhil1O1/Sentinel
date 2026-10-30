@@ -1,4 +1,7 @@
 import { Check, Copy, FolderOpen, Lock, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useEffect, useRef, useState } from "react";
 import { api, type AccessKind, type RuleAction, type RuleSnippet, type SeenNode, type SessionSummary } from "../lib/api";
 import { bytes, count, tildify, when } from "../lib/format";
@@ -42,21 +45,21 @@ export function SeenDetail({ node, home, sessions, now, onOpen, onError }: { nod
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <h2 className="truncate text-[15px] font-semibold tracking-tight">{node.name || "/"}</h2>
-              {!node.is_dir && meta && <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">{meta.label}</span>}
-              {file?.gone && <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-500 dark:bg-zinc-800">deleted or moved</span>}
-              {file?.refused && <span className="rounded-full bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-white dark:bg-white dark:text-zinc-900">refused</span>}
+              {!node.is_dir && meta && <Badge variant="secondary">{meta.label}</Badge>}
+              {file?.gone && <Badge variant="outline">deleted or moved</Badge>}
+              {file?.refused && <Badge>refused</Badge>}
               {hot && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-rose-600 px-2 py-0.5 text-[11px] font-medium text-white">
+                <Badge variant="destructive">
                   <ShieldAlert className="size-3" aria-hidden="true" /> {node.is_dir ? `${count(node.hit, "protected file")} inside` : file?.rule}
-                </span>
+                </Badge>
               )}
             </div>
             <div className="mt-0.5 break-all font-mono text-[11px] text-zinc-500">{tildify(node.path, home)}</div>
           </div>
           {node.is_dir && (
-            <button type="button" onClick={() => onOpen(node.path)} className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1 text-[12px] font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800">
-              <FolderOpen className="size-3.5" aria-hidden="true" /> Open
-            </button>
+            <Button type="button" variant="outline" size="sm" onClick={() => onOpen(node.path)}>
+              <FolderOpen aria-hidden="true" /> Open
+            </Button>
           )}
         </div>
 
@@ -95,7 +98,7 @@ export function SeenDetail({ node, home, sessions, now, onOpen, onError }: { nod
 
         {file && file.touches.length > 0 && (
           <div className="mt-4">
-            <h3 className="text-[11px] font-medium tracking-wide text-zinc-400 uppercase">Who touched it</h3>
+            <h3 className="text-[11px] font-medium text-zinc-400">Who touched it</h3>
             <ul className="mt-1.5 space-y-2">
               {file.touches.map((t, i) => (
                 <li key={`${t.agent}-${t.outside}-${i}`} className="flex gap-2.5">
@@ -179,7 +182,7 @@ function Protect({ node, onError }: { node: SeenNode; onError: (e: unknown) => v
   const covered = node.covered;
   return (
     <section aria-label="Protect this" className="min-w-0 md:border-l md:border-zinc-200 md:pl-6 dark:md:border-zinc-800">
-      <h3 className="flex items-center gap-1.5 text-[11px] font-medium tracking-wide text-zinc-400 uppercase">
+      <h3 className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
         <Lock className="size-3" aria-hidden="true" /> Protect {node.is_dir ? "this folder" : "this file"}
       </h3>
       {covered ? (
@@ -193,26 +196,26 @@ function Protect({ node, onError }: { node: SeenNode; onError: (e: unknown) => v
         <p className="mt-1.5 text-[12px] text-zinc-500">Not on your protected list, so touching it raises no alert.</p>
       )}
       {!open ? (
-        <button type="button" onClick={() => setOpen(true)} className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-zinc-700 dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200">
-          <ShieldAlert className="size-3.5" aria-hidden="true" /> {covered ? "Add another rule" : "Make a rule"}
-        </button>
+        <Button type="button" size="sm" onClick={() => setOpen(true)}>
+          <ShieldAlert aria-hidden="true" /> {covered ? "Add another rule" : "Make a rule"}
+        </Button>
       ) : (
         <div className="mt-2">
-          <div role="radiogroup" aria-label="What should happen" className="flex rounded-lg bg-zinc-100 p-0.5 text-[12px] dark:bg-zinc-800">
+          <ToggleGroup type="single" variant="outline" size="sm" aria-label="What should happen" value={action} onValueChange={(v) => v && setAction(v as typeof action)} className="w-full">
             {ACTIONS.map((a) => (
-              <button key={a.id} type="button" role="radio" aria-checked={action === a.id} title={a.help} onClick={() => setAction(a.id)} className={`flex-1 rounded-md px-2.5 py-1 ${action === a.id ? "bg-white font-medium shadow-sm dark:bg-zinc-700" : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"}`}>
+              <ToggleGroupItem key={a.id} value={a.id} title={a.help} className="flex-1 text-[12px]">
                 {a.label}
-              </button>
+              </ToggleGroupItem>
             ))}
-          </div>
+          </ToggleGroup>
           <p className="mt-1 text-[11px] text-zinc-400">{ACTIONS.find((a) => a.id === action)?.help}.</p>
           <pre tabIndex={0} aria-label="Rule to paste into the config file" className="mt-2 overflow-x-auto rounded-lg border border-zinc-200 bg-zinc-50 p-2.5 font-mono text-[11px] leading-relaxed select-all dark:border-zinc-700 dark:bg-zinc-900">
             {snippet ? snippet.toml : "…"}
           </pre>
           <div className="mt-2 flex items-center gap-2">
-            <button type="button" onClick={copy} disabled={!snippet} className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1 text-[12px] font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:hover:bg-zinc-800">
-              {copied === "yes" ? <Check className="size-3.5 text-emerald-600" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />} {copied === "yes" ? "Copied" : "Copy"}
-            </button>
+            <Button type="button" variant="outline" size="sm" onClick={copy} disabled={!snippet}>
+              {copied === "yes" ? <Check className="text-emerald-600" aria-hidden="true" /> : <Copy aria-hidden="true" />} {copied === "yes" ? "Copied" : "Copy"}
+            </Button>
             <span role="status" className="text-[11px] text-rose-600">
               {copied === "failed" ? "Couldn't copy: select the text and copy it." : ""}
             </span>
