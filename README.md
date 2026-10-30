@@ -155,7 +155,9 @@ sentinel hook print-config claude-code   # or gemini-cli, cursor
 
 The hook also asks before a shell command that downloads code and runs it
 straight away: `curl … | sh`, `curl -o f … && sh f`, `sh -c "$(curl …)"`,
-`bash <(curl …)`, `irm … | iex`. This is the shape of the attack in
+`bash <(curl …)`, `irm … | iex`, `curl … > f; sh f`, `iex (irm …)`,
+`certutil -urlcache … && a.exe`, `powershell -enc …`, and decoded text piped
+into a shell (`base64 -d | sh`). This is the shape of the attack in
 [How abliterated models can get you pwned](https://projectdiscovery.io/research/how-abliterated-models-can-get-you-pwned),
 where a tampered model's one innocent-looking command fetches a script that
 reads `.env` files and SSH keys. A download that is only read (`curl … | jq`,
@@ -170,6 +172,9 @@ when that file's rule only alerts: `curl -d @.env`, `curl -F f=@key`,
 only logs in with (`ssh -i`, `curl --cert`) don't count. Paths inside code
 given as text (`bash -c "…"`, `python -c "…"`, `eval`, `cmd /c`, `$(…)`) are
 checked like any other.
+
+Reading the files that guard Sentinel's checks (`cat ~/.claude/settings.json`,
+`jq`, `grep`, `ls`) passes; a command that could change one still asks.
 
 ## Platforms
 

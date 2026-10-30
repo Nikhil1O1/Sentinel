@@ -127,11 +127,21 @@ command can take a machine's secrets, so it is checked in both places.
     from its input (`sh`, `bash -s -- -y`, `python3 -`, `iex`), not one given a
     script or `-c` text (`python3 -m json.tool`, `node parse.js`);
   - a file a fetcher writes (`-o`, `-O`, `--output`, wget's `-O` or the URL's
-    name) is later run, directly or by a shell or interpreter, on the same
+    name, a `>` or `>>` redirect, PowerShell's `-OutFile`/`-Destination`,
+    the file after the URL in `certutil -urlcache` and `bitsadmin /transfer`)
+    is later run (a bare `a.exe` counts, as Windows runs it from the folder), directly or by a shell or interpreter, on the same
     line, following `cd`;
   - a shell, `eval` or `source` is handed the output of a fetch
     (`sh -c "$(curl …)"`, `bash <(curl …)`);
-  - or the text given to `sh -c` / `eval` (up to three levels) does any of
+  - `iex` is on the line with a download (`iex (irm …)`, `iex ((New-Object
+    Net.WebClient).DownloadString(…))`);
+  - decoded text is piped into a shell or interpreter that reads its code from
+    its input (`base64 -d | sh`, `xxd -r`, `openssl enc -d`): nothing was
+    downloaded, but nobody could read the code first;
+  - inline code of an interpreter uses the network and `exec(`/`eval(`s what
+    it got (`python3 -c "exec(urlopen(…).read())"`);
+  - or the text given to `sh -c` / `eval` / `powershell -enc` (up to three
+    levels; the encoded text is UTF-16LE base64, decoded) does any of
     that, including a file downloaded earlier on the line. `NAME=value`
     settings and prefixes such as `sudo` (with its options), `env`, `timeout`
     and `nice` are looked through, and so is a `(…)` or `{ …; }` group before
@@ -143,7 +153,8 @@ command can take a machine's secrets, so it is checked in both places.
   isn't a script either. The watcher uses the same rule (`detect::entry`).
 
   This is regardless of `preset`: the hook can only ask, and a `block` rule
-  still denies first. Fetchers are `curl`, `wget`, `irm`, `iwr`; runners are
+  still denies first. Fetchers are `curl`, `wget`, `irm`, `iwr`, `certutil`,
+  `bitsadmin`, `Start-BitsTransfer`; runners are
   the common shells and interpreters plus `eval` and `iex` (`detect.rs`).
 
 ### Launching agents (`sentinel run`)
@@ -311,7 +322,10 @@ fixed folder (`~/.ssh/**`, not `**/.env`). Block rules deny; pause rules ask whe
 commands) and deny where it can't (Gemini CLI, Cursor file reads). Unreadable config or input never results in "allow". A call that may
 change Sentinel's config or an agent's hook settings (any tool but the
 read-only ones, shell commands included) asks first, or is denied where the
-agent can't ask, so an agent can't switch the checks off.
+agent can't ask, so an agent can't switch the checks off. A shell command
+that only reads them does not: every word that names one has to be an operand
+of a program that only reads (`cat`, `jq`, `grep`, `ls`, `diff`, ...), with
+nothing redirected into one and no code given as text that names one.
 Paths are also read from curl's `@file` forms, `--opt=value`, `file://` URLs,
 `$(…)`, code given to a shell or interpreter as text (shells recursively, three
 deep; other languages by their string literals) and `cmd /c`. A protected
@@ -338,11 +352,13 @@ are left out.
   anything not started through `run` are unaffected; so is you running the agent
   without it.
 - Download-then-run is a heuristic over what a command line or the process
-  tree shows, not a guarantee. Not caught: fetch and use inside one
-  interpreter call (`python3 -c "…urllib…"`), a download that is only run later
-  by something outside the session (a login item, cron), downloaders other
-  than `curl`/`wget`/`irm`/`iwr` (`git clone`, `scp`, `nc`, `/dev/tcp`), the
-  `>` redirect form (`curl … > f && sh f`), paths the hook can't see through
+  tree shows, not a guarantee. Not caught: fetch and use in one interpreter
+  call other than `exec`/`eval` of what it got (writing it to a file and
+  running that), a download that is only run later by something outside the
+  session (a login item, cron), downloaders other than the listed ones
+  (`git clone`, `scp`, `nc`, `/dev/tcp`, `DownloadFile` followed by
+  `Start-Process`), decoding to a file that is run later, paths the hook
+  can't see through
   (variables other than `$HOME`, runtime-built names), and `curl … | sh` in
   the watcher (only the hook sees a pipe). What the script then reads is still
   watched by the protected rules, which is the backstop. The hook sees an
