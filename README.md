@@ -178,6 +178,16 @@ only logs in with (`ssh -i`, `curl --cert`) don't count. Paths inside code
 given as text (`bash -c "…"`, `python -c "…"`, `eval`, `cmd /c`, `$(…)`) are
 checked like any other.
 
+A command is also checked for what it changes: `>` and `>>`, `tee`, `cp`, `mv`,
+`rm`, `sed -i`, `dd of=`, a download's output file, `Set-Content` and the like.
+A rule that only counts changes (shell startup files, agent settings, your own
+`kinds = ["write", …]`) asks when a command would change what it covers, and a
+command that only reads it passes. MCP tools are checked by every value in their
+arguments that looks like a path; one that uploads or sends (`upload`, `send`,
+`post`, `email`, …) is sending the paths it is given, so those ask like `curl -d
+@file`, and one that only reads (`read`, `get`, `list`, …) may look at the
+guarded settings.
+
 Reading the files that guard Sentinel's checks (`cat ~/.claude/settings.json`,
 `jq`, `grep`, `ls`) passes; a command that could change one still asks.
 
@@ -186,8 +196,7 @@ Codex needs its hook trusted once: after adding the snippet to
 Codex and approve it. Codex runs a call even when a hook asks about it, so
 where Claude Code would ask, Codex is refused with the reason, and you run the
 command yourself or change the rule. Shell commands and `apply_patch` edits are
-checked, and the file paths in an MCP tool's arguments (nothing else of what an
-MCP tool does yet).
+checked, and so are the paths in an MCP tool's arguments.
 
 ## Platforms
 

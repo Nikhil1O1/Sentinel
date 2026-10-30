@@ -100,7 +100,8 @@ agents' hooks) and "Persistence" (shell startup files, `authorized_keys`,
 launch agents, systemd user units, the Startup folder, git hooks). A rename's
 destination is checked as a create. The page's "which rule covers this" ignores
 kinds. The hook takes a tool's paths as writes when its name says it writes
-(`Write`, `Edit`, `replace`, ...) and a shell command's as reads.
+(`Write`, `Edit`, `replace`, ...) and a shell command's as reads, except the
+ones it is seen to change (below).
 
 The built-ins start as alerts, and `preset` raises some of them. `standard`
 (the default) makes "SSH keys", "Environment files", "Private keys" and "Cloud
@@ -338,6 +339,32 @@ that uses the network, asks whatever the rule's action (a `block` rule still
 denies). Options whose file the program keeps (`ssh -i`, `curl -o`/`--cert`)
 are left out.
 
+**What a shell command changes.** The files a command is seen to change are
+checked as changes, so a rule that only counts changes ("Persistence", "Agent
+and Sentinel settings", `kinds` of your own) hits `echo … >> ~/.zshrc` and
+`cp x ~/deploy/y`, and a command that only reads those paths passes. Seen as a
+change: where `>`, `>>`, `&>` or `>|` go; the operands of `tee`, `sponge`,
+`truncate`, `chmod`, `chown`, `touch`, `mkdir`, `rm`, `rmdir`, `unlink`,
+`shred`; the sources (rename) and last operand (create) of `mv`; the last
+operand (write or create) of `cp`, `rsync`, `scp`, `install`, `ln`; `dd of=`;
+the operands of `sed`, `perl` or `ruby` with `-i`; the file `curl`/`wget` save
+to; PowerShell's and cmd's `Set-Content`, `Add-Content`, `Out-File`,
+`Remove-Item`, `New-Item`, `Copy-Item`, `Move-Item`, `Rename-Item`, `del`,
+`copy`, `move`, `ren`; and, in code given to an interpreter, the string literals
+when it has a write call (`'w'`, `write`, `unlink`, `rename`, ...).
+
+**MCP tools** (`mcp__server__tool`, or `server__tool`) take whatever arguments
+their server defines, so every string in them that looks like a path (one
+line, no spaces unless it starts like a path, also `file://` URLs and
+`$HOME`) is one, under any key and nested; text the tool works on (`content`,
+`text`, `body`, `message`, `query`, ...) isn't. A tool whose name says it
+sends (`upload`, `send`, `post`, `email`, `attach`, `share`, `put`, ...) is
+sending the paths it is given, so they ask like `curl -d @file`, whatever the
+rule's action. One whose name says it only reads (`read`, `get`, `list`,
+`search`, ... with nothing that changes) may look at the guarded settings. The
+hook can't see what a tool sends in its text arguments, or what it reads from a
+folder it isn't told.
+
 Codex (`~/.codex/hooks.json` or a project's `.codex/hooks.json`; it skips a
 new or changed hook until you trust it with `/hooks`) sends shell commands as
 `Bash`, file edits as `apply_patch` with the whole patch as `tool_input.command`,
@@ -350,6 +377,9 @@ included among the ones that only read. A search that names a file (`rg x file`)
 covers that file, not the folder it runs in.
 
 ### Known gaps
+- Shell changes are the ones listed above. Not seen: what a script or program
+  writes (`python3 build.py`, `make`), `git checkout`/`restore`/`apply`,
+  `tar -x`, `unzip`, and programs not named there. The watcher records those.
 - `sentinel run` is macOS only (it needs `sandbox-exec`, which Apple deprecates
   but ships). It records where connections go, not what they carry or how
   much: an upload to a host that always passes (`github.com`) or was allowed is

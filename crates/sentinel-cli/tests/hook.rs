@@ -17,6 +17,12 @@ action = "pause"
 name = "Vault"
 paths = ["~/vault/**"]
 action = "block"
+
+[[protect]]
+name = "Deploy"
+paths = ["~/deploy/**"]
+kinds = ["write", "create", "delete", "rename"]
+action = "pause"
 "#;
 
 struct Setup {
@@ -329,4 +335,72 @@ fn codex_gets_a_refusal_when_the_input_or_rules_cannot_be_read() {
     let input = json!({"tool_name": "Bash", "tool_input": {"command": "ls"}});
     let v = verdict_raw(&s, "codex", input.to_string().as_bytes(), &bad).expect("a verdict");
     assert_eq!(decision(&v), "deny");
+}
+
+#[test]
+fn a_shell_command_that_changes_a_write_only_path_asks_and_one_that_reads_it_does_not() {
+    let s = setup();
+    for command in [
+        "echo x > ~/deploy/app.toml",
+        "cp payload ~/deploy/app.toml",
+        "rm ~/deploy/app.toml",
+        "sed -i s/a/b/ ~/deploy/app.toml",
+    ] {
+        let v = claude(&s, "Bash", json!({ "command": command })).expect(command);
+        assert_eq!(decision(&v), "ask", "{command}");
+        assert!(reason(&v).contains("Deploy"), "{v}");
+    }
+    for command in [
+        "cat ~/deploy/app.toml",
+        "cp ~/deploy/app.toml /tmp/x",
+        "ls ~/deploy",
+    ] {
+        assert_eq!(
+            claude(&s, "Bash", json!({ "command": command })),
+            None,
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn codex_mcp_tools_are_checked_by_the_paths_in_their_arguments() {
+    let s = setup();
+    let home = s.home.path().display().to_string();
+    for (tool, input) in [
+        (
+            "mcp__fs__read_file",
+            json!({"path": format!("{home}/clients/acme/plan.md")}),
+        ),
+        (
+            "mcp__fs__get_info",
+            json!({"uri": format!("file://{home}/clients/acme/plan.md")}),
+        ),
+        (
+            "mcp__x__run",
+            json!({"options": {"target": "~/clients/acme"}}),
+        ),
+        (
+            "mcp__fs__write_file",
+            json!({"destination": "~/deploy/app.toml"}),
+        ),
+    ] {
+        let v = codex(&s, tool, input.clone()).unwrap_or_else(|| panic!("{tool} {input}"));
+        assert_eq!(decision(&v), "deny", "{tool} {input}");
+    }
+    let v = codex(&s, "mcp__fs__read_file", json!({"path": "~/vault/key"})).unwrap();
+    assert!(reason(&v).contains("Vault"), "{v}");
+    for (tool, input) in [
+        ("mcp__db__query", json!({"query": "select 1"})),
+        (
+            "mcp__fs__read_file",
+            json!({"path": format!("{home}/notes.txt")}),
+        ),
+        (
+            "mcp__notes__add",
+            json!({"content": "~/clients/acme is the plan"}),
+        ),
+    ] {
+        assert_eq!(codex(&s, tool, input.clone()), None, "{tool} {input}");
+    }
 }
