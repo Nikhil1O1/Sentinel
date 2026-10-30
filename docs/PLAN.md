@@ -40,8 +40,8 @@ It runs on your machine only. Nothing is uploaded.
    the watcher can't do on macOS. `sentinel shims install` makes the usual
    command start this way. Not done: looking inside HTTPS traffic, holding a
    host only after a protected read, Linux and Windows.
-6. **Before-access protection beyond Claude Code.** Partly done. Gemini CLI
-   and Cursor are now stopped before the access through their own hook
+6. **Before-access protection beyond Claude Code.** Partly done. Gemini CLI,
+   Cursor and Codex are now stopped before the access through their own hook
    systems, on every OS. Stopping *any* program in advance on macOS still
    needs Apple's Endpoint Security approval, which only Apple can grant (a
    program launched with `sentinel run` doesn't need it, for `block` paths
@@ -122,7 +122,7 @@ command can take a machine's secrets, so it is checked in both places.
   file, not on `/bin/sh`. Paths are compared with macOS's `/private/tmp` and
   `/tmp` spellings treated alike. This needs no hook, so it covers Codex and
   scripts run outside a tool call.
-- **Hook.** For a shell command the hook asks (Gemini CLI: refuses) when
+- **Hook.** For a shell command the hook asks (Gemini CLI and Codex: refuse) when
   - a fetcher's output is piped into a shell or interpreter that reads its code
     from its input (`sh`, `bash -s -- -y`, `python3 -`, `iex`), not one given a
     script or `-c` text (`python3 -m json.tool`, `node parse.js`);
@@ -311,15 +311,15 @@ foreign `Origin` are refused.
 cookie as the rest.
 
 ### Agent hooks
-`sentinel hook claude-code|gemini-cli|cursor` runs as the agent's pre-tool hook
-(Claude Code `PreToolUse`, Gemini CLI `BeforeTool`, Cursor `beforeReadFile` /
-`beforeShellExecution`). It checks the paths a call names (file paths, path
+`sentinel hook claude-code|codex|gemini-cli|cursor` runs as the agent's pre-tool
+hook (Claude Code and Codex `PreToolUse`, Gemini CLI `BeforeTool`, Cursor
+`beforeReadFile` / `beforeShellExecution`). It checks the paths a call names (file paths, path
 lists, glob patterns, words of shell commands, following `cd`) against the
 rules, also with symlinks resolved and wildcards expanded on disk. A search
 that reads everything under a folder (`grep -r`, `rg`, `find`, the Grep tool,
 `**` globs) counts as touching what is protected inside it, for rules with a
 fixed folder (`~/.ssh/**`, not `**/.env`). Block rules deny; pause rules ask where the agent can ask (Claude Code, Cursor shell
-commands) and deny where it can't (Gemini CLI, Cursor file reads). Unreadable config or input never results in "allow". A call that may
+commands) and deny where it can't (Gemini CLI, Codex, Cursor file reads). Unreadable config or input never results in "allow". A call that may
 change Sentinel's config or an agent's hook settings (any tool but the
 read-only ones, shell commands included) asks first, or is denied where the
 agent can't ask, so an agent can't switch the checks off. A shell command
@@ -334,6 +334,17 @@ path given to a network program (`curl`, `wget`, `irm`/`iwr`, `nc`, `socat`,
 that uses the network, asks whatever the rule's action (a `block` rule still
 denies). Options whose file the program keeps (`ssh -i`, `curl -o`/`--cert`)
 are left out.
+
+Codex (`~/.codex/hooks.json` or a project's `.codex/hooks.json`; it skips a
+new or changed hook until you trust it with `/hooks`) sends shell commands as
+`Bash`, file edits as `apply_patch` with the whole patch as `tool_input.command`,
+and MCP tools by their `mcp__…` name. The hook reads an edit's files from the
+patch headers (`*** Add|Update|Delete File:`, `*** Move to:`) and checks them as
+writes. Codex runs a call anyway when a hook answers "ask" (it marks the hook as
+failed), so every ask is answered with a deny and a reason that says why. Codex
+has no read tool, so its reads are shell commands, `sed -n '1,200p' file`
+included among the ones that only read. A search that names a file (`rg x file`)
+covers that file, not the folder it runs in.
 
 ### Known gaps
 - `sentinel run` is macOS only (it needs `sandbox-exec`, which Apple deprecates

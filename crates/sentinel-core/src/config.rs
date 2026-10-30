@@ -185,9 +185,11 @@ fn default_protect() -> Vec<ProtectRule> {
                 "~/.cursor/hooks.json",
                 "**/.cursor/hooks.json",
                 // Codex keeps its sessions and logs here too; only the
-                // file that holds its hooks.
+                // files that hold its hooks.
                 "~/.codex/config.toml",
                 "**/.codex/config.toml",
+                "~/.codex/hooks.json",
+                "**/.codex/hooks.json",
             ],
         ),
         protect_writes(
@@ -1165,6 +1167,8 @@ mod tests {
             "/Users/me/code/app/.claude/settings.local.json",
             "/Users/me/.config/sentinel/config.toml",
             "/Users/me/.codex/config.toml",
+            "/Users/me/.codex/hooks.json",
+            "/Users/me/code/app/.codex/hooks.json",
             "/Users/me/.cursor/hooks.json",
         ] {
             assert_eq!(standard.protected(path, AccessKind::Read), None, "{path}");

@@ -163,6 +163,11 @@ enum HookCmd {
         #[command(flatten)]
         config: ConfigArgs,
     },
+    /// Codex PreToolUse hook: reads the tool call on stdin.
+    Codex {
+        #[command(flatten)]
+        config: ConfigArgs,
+    },
     /// Print the settings that install a hook.
     PrintConfig {
         #[arg(value_enum, default_value = "claude-code")]
@@ -245,6 +250,7 @@ fn main() -> anyhow::Result<()> {
                 HookCmd::ClaudeCode { config } => (hook::Agent::ClaudeCode, config),
                 HookCmd::GeminiCli { config } => (hook::Agent::GeminiCli, config),
                 HookCmd::Cursor { config } => (hook::Agent::Cursor, config),
+                HookCmd::Codex { config } => (hook::Agent::Codex, config),
                 HookCmd::PrintConfig { agent } => {
                     println!("{}", hook::settings_snippet(agent));
                     return Ok(());

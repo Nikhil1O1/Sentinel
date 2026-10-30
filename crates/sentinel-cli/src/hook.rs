@@ -1,6 +1,6 @@
 //! Pre-tool hooks for AI agents that have them: Claude Code (`PreToolUse`),
-//! Gemini CLI (`BeforeTool`) and Cursor (`beforeReadFile`,
-//! `beforeShellExecution`). The agent runs the hook before each tool call and
+//! Codex (`PreToolUse`), Gemini CLI (`BeforeTool`) and Cursor
+//! (`beforeReadFile`, `beforeShellExecution`). The agent runs the hook before each tool call and
 //! waits for the answer, so this is where a protected path can be stopped
 //! *before* it is touched, on any OS and without root. The hook checks the
 //! paths a call names against the protected rules: `pause` rules ask you
@@ -23,6 +23,7 @@ pub enum Agent {
     ClaudeCode,
     GeminiCli,
     Cursor,
+    Codex,
 }
 
 #[derive(Deserialize, Default)]
@@ -65,6 +66,15 @@ impl Call {
             Some("beforeShellExecution") => {
                 ("Shell".to_string(), json!({ "command": input.command }))
             }
+            // Codex's file edits: the whole patch is the "command", and the
+            // files it changes are named in its headers.
+            _ if input.tool_name == "apply_patch" => {
+                let patch = input.tool_input.get("command").and_then(Value::as_str);
+                (
+                    input.tool_name,
+                    json!({ "paths": patch_paths(patch.unwrap_or_default()) }),
+                )
+            }
             _ => (input.tool_name, input.tool_input),
         };
         Self {
@@ -74,6 +84,24 @@ impl Call {
             event,
         }
     }
+}
+
+/// The files an `apply_patch` patch adds, changes, deletes or moves to.
+fn patch_paths(patch: &str) -> Vec<String> {
+    const HEADERS: [&str; 4] = [
+        "*** Add File:",
+        "*** Update File:",
+        "*** Delete File:",
+        "*** Move to:",
+    ];
+    patch
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let rest = HEADERS.iter().find_map(|h| line.strip_prefix(h))?;
+            Some(rest.trim().to_string()).filter(|p| !p.is_empty())
+        })
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -138,6 +166,25 @@ fn render(agent: Agent, event: Option<&str>, verdict: Verdict) -> Option<Value> 
             Verdict::Allow => None,
             Verdict::Ask(r) | Verdict::Deny(r) => Some(json!({ "decision": "deny", "reason": r })),
         },
+        // Codex has no "ask" either, and runs the call anyway if a hook says
+        // "ask". Claude Code's answer, with every ask turned into a refusal.
+        Agent::Codex => {
+            let reason = match verdict {
+                Verdict::Allow => return None,
+                Verdict::Ask(r) => format!(
+                    "{r} Codex can't ask you, so Sentinel refused it: run it yourself, or \
+                     change the rule, if it is fine."
+                ),
+                Verdict::Deny(r) => r,
+            };
+            Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }))
+        }
         // Cursor treats missing or invalid output from a permission hook as
         // a block, so it always gets an answer. File reads can't "ask".
         Agent::Cursor => {
@@ -279,13 +326,35 @@ const READ_ONLY_PROGRAMS: &[&str] = &[
     "get-item",
 ];
 
+/// `sed -n '1,200p' file`: sed only printing line ranges, as agents read
+/// part of a file. Any other script could write (`w`, `e`) and `-i` does.
+fn sed_prints_only(args: &[String]) -> bool {
+    let mut quiet = false;
+    let mut script = None;
+    for arg in args {
+        match arg.strip_prefix('-') {
+            Some("n") => quiet = true,
+            Some(_) => return false,
+            None if script.is_none() => script = Some(arg),
+            None => {}
+        }
+    }
+    quiet
+        && script.is_some_and(|s| {
+            s.ends_with('p') && s.chars().all(|c| c.is_ascii_digit() || ",;$p ".contains(c))
+        })
+}
+
 /// Whether every word of the command line that names a guarded path is an
 /// operand of a program that only reads, and nothing is redirected into one.
 fn reads_only(command: &str, guard: &GlobSet, cwd: &str, home: &str, depth: usize) -> bool {
     commands(command, cwd, home, false).iter().all(|cmd| {
-        let reads = detect::unwrapped(&cmd.words)
-            .first()
-            .is_some_and(|w| READ_ONLY_PROGRAMS.contains(&detect::program(w).as_str()));
+        let run = detect::unwrapped(&cmd.words);
+        let reads = run.first().is_some_and(|w| {
+            let program = detect::program(w);
+            READ_ONLY_PROGRAMS.contains(&program.as_str())
+                || (program == "sed" && sed_prints_only(&run[1..]))
+        });
         let guarded = |word: &str| {
             word_paths(word)
                 .into_iter()
@@ -319,6 +388,8 @@ const HOOK_SETTINGS: &[&str] = &[
     "**/.claude/settings.local.json",
     "**/.gemini/settings.json",
     "**/.cursor/hooks.json",
+    "**/.codex/hooks.json",
+    "**/.codex/config.toml",
 ];
 
 /// Tools that only read. Any other tool that names a guarded file, a shell
@@ -739,14 +810,21 @@ fn searched_folders(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<Str
             if !RECURSIVE_COMMANDS.contains(&program) && !words.iter().any(|w| recursive_flag(w)) {
                 continue;
             }
-            let folders: Vec<String> = words[1..]
+            let operands: Vec<String> = words[1..]
                 .iter()
                 .filter(|w| !w.starts_with('-'))
                 .flat_map(|w| spellings(w, &dir, home))
-                .filter(|p| Path::new(p).is_dir())
                 .collect();
-            // Without a folder they search the one they run in.
+            let folders: Vec<String> = operands
+                .iter()
+                .filter(|p| Path::new(p).is_dir())
+                .cloned()
+                .collect();
+            // Without a folder or a file they search the folder they run in.
             if folders.is_empty() {
+                if operands.iter().any(|p| Path::new(p).is_file()) {
+                    continue;
+                }
                 out.push(dir);
             } else {
                 out.extend(folders);
@@ -1409,6 +1487,23 @@ pause rules make Claude Code ask before the tool runs; block rules deny it."#
 }
 
 Gemini CLI can't ask, so pause and block rules both deny, with a reason."#
+        }
+        Agent::Codex => {
+            r#"Add to ~/.codex/hooks.json (merge with any existing "hooks"; a project's
+.codex/hooks.json works too):
+
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "sentinel hook codex" }] }
+    ]
+  }
+}
+
+Codex skips a new or changed hook until you trust it: run /hooks in Codex and
+approve it. Codex can't ask, so pause and block rules both refuse the call,
+with a reason. Shell commands and apply_patch edits are checked, and the file
+paths in an MCP tool's arguments."#
         }
         Agent::Cursor => {
             r#"Add to ~/.cursor/hooks.json (merge with any existing hooks):

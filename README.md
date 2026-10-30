@@ -88,7 +88,7 @@ or `wget`; without it that is an alert. Rules you write keep the action you
 give them.
 
 Two built-in rules only count changes. **Agent and Sentinel settings**
-(`~/.claude/settings*.json`, `~/.codex/config.toml`, `~/.config/sentinel/**`,
+(`~/.claude/settings*.json`, `~/.codex/hooks.json`, `~/.config/sentinel/**`,
 …) guards the files that could switch Sentinel or an agent's hook off; strict
 **blocks** changes to them. **Persistence** (shell startup files,
 `~/.ssh/authorized_keys`, launch agents, systemd user units, the Windows
@@ -142,7 +142,8 @@ the agent without it. macOS only for now; Linux and Windows aren't supported.
 
 ## Agent hooks (stop access before it happens)
 
-Claude Code, Gemini CLI and Cursor can run a command before each tool call.
+Claude Code, Codex, Gemini CLI and Cursor can run a command before each tool
+call.
 `sentinel hook <agent>` is that command: it refuses tool calls that touch a
 `block` path and asks first (where the agent can ask) for `pause` paths. It
 needs no root and works on every OS. It reads Windows spellings of paths too
@@ -150,7 +151,7 @@ needs no root and works on every OS. It reads Windows spellings of paths too
 `%USERPROFILE%`).
 
 ```sh
-sentinel hook print-config claude-code   # or gemini-cli, cursor
+sentinel hook print-config claude-code   # or codex, gemini-cli, cursor
 ```
 
 The hook also asks before a shell command that downloads code and runs it
@@ -161,8 +162,8 @@ into a shell (`base64 -d | sh`). This is the shape of the attack in
 [How abliterated models can get you pwned](https://projectdiscovery.io/research/how-abliterated-models-can-get-you-pwned),
 where a tampered model's one innocent-looking command fetches a script that
 reads `.env` files and SSH keys. A download that is only read (`curl … | jq`,
-`curl … | python3 -m json.tool`) is left alone. Gemini CLI can't ask, so it
-refuses these. In the live view, running a file a session downloaded raises an
+`curl … | python3 -m json.tool`) is left alone. Gemini CLI and Codex can't ask,
+so they refuse these. In the live view, running a file a session downloaded raises an
 alert for agents without hooks too.
 
 It also asks before a command sends a protected file over the network, even
@@ -176,11 +177,19 @@ checked like any other.
 Reading the files that guard Sentinel's checks (`cat ~/.claude/settings.json`,
 `jq`, `grep`, `ls`) passes; a command that could change one still asks.
 
+Codex needs its hook trusted once: after adding the snippet to
+`~/.codex/hooks.json` (merge it with any hooks already there), run `/hooks` in
+Codex and approve it. Codex runs a call even when a hook asks about it, so
+where Claude Code would ask, Codex is refused with the reason, and you run the
+command yourself or change the rule. Shell commands and `apply_patch` edits are
+checked, and the file paths in an MCP tool's arguments (nothing else of what an
+MCP tool does yet).
+
 ## Platforms
 
 | | Watch | Pause | Refuse before access |
 |---|---|---|---|
-| macOS | `eslogger` | yes | agent hooks (Claude Code, Gemini CLI, Cursor) |
+| macOS | `eslogger` | yes | agent hooks (Claude Code, Codex, Gemini CLI, Cursor) |
 | Linux | `fanotify` | yes | yes (`block` rules), plus agent hooks |
 | Windows | ETW (untested) | yes | agent hooks |
 

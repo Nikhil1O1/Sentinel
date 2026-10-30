@@ -123,7 +123,9 @@
         "~/.cursor/hooks.json",
         "**/.cursor/hooks.json",
         "~/.codex/config.toml",
-        "**/.codex/config.toml"
+        "**/.codex/config.toml",
+        "~/.codex/hooks.json",
+        "**/.codex/hooks.json"
       ]
     },
     {
