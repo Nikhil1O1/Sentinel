@@ -56,6 +56,7 @@ jobs:
   # privileged container, the way scripts/linux-smoke.sh describes.
   linux-sensor:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: |

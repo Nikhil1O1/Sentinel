@@ -9,6 +9,10 @@
 # resumes the agent each time it is frozen and checks what Sentinel recorded.
 # Every check prints PASS or FAIL, and the exit status is the number of FAILs.
 set -u
+# Run from a copy: /src is unmounted below, and bash reads its script as it goes.
+if [ "${SMOKE_COPY:-}" != 1 ]; then
+  cp "$0" /tmp/linux-smoke.sh && SMOKE_COPY=1 exec bash /tmp/linux-smoke.sh "$@"
+fi
 cd /src
 export CARGO_TARGET_DIR=/cache/target
 FAILS=0
@@ -19,10 +23,37 @@ check() {
 cargo build -q -p sentinel-cli 2>&1 | tail -5
 check "sentinel builds" '[ -x "$CARGO_TARGET_DIR/debug/sentinel" ]'
 # As root, so the fanotify tests that need privileges run too.
-UNIT=$(cargo test -q -p sentinel-sensor -p sentinel-core 2>&1)
+UNIT=$(timeout 900 cargo test -q -p sentinel-sensor -p sentinel-core 2>&1)
 echo "$UNIT" | grep -E "test result|FAILED|panicked"
 check "sensor and core unit tests pass" '! echo "$UNIT" | grep -qE "FAILED|panicked|error(\[|:)"'
-B=$CARGO_TARGET_DIR/debug/sentinel
+install -m 755 "$CARGO_TARGET_DIR/debug/sentinel" /usr/local/bin/sentinel
+B=/usr/local/bin/sentinel
+# The watcher marks whole filesystems. /src, the cache and Docker's /etc files
+# live on the runner's own disk, so every process on the runner would wait on
+# this watcher too, and a stuck one would take the runner (and the log) down.
+cd /
+for m in /src /cache /etc/hosts /etc/hostname /etc/resolv.conf; do
+  umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || echo "could not unmount $m"
+done
+# If the watcher stops answering the kernel, every open on a watched disk
+# waits, this script's included. The watchdog uses builtins only: after
+# WATCHDOG seconds it records where each process is waiting and kills the
+# watcher, which lets everything waiting on it go on.
+WATCHDOG=240
+exec 9<> <(:)
+watchdog() {
+  read -r -t "$WATCHDOG" -u 9 _
+  echo "== watchdog: the watcher ($1) is still running after ${WATCHDOG}s"
+  local t p
+  for t in /proc/"$1"/task/*; do
+    echo "-- thread ${t##*/} $(< "$t"/comm) wchan=$(< "$t"/wchan)"
+    echo "$(< "$t"/stack)"
+  done
+  for p in /proc/[0-9]*; do
+    [ -r "$p"/stat ] && echo "$(< "$p"/stat) wchan=$(< "$p"/wchan)"
+  done 2>/dev/null
+  kill -9 "$1"
+}
 mkdir -p /root/.config/sentinel /root/secret /srv/proj /srv/clients/acme
 echo "top secret" > /root/secret/key
 echo "hello" > /srv/proj/a.txt
@@ -52,6 +83,9 @@ cp "$(readlink -f /usr/bin/python3)" /usr/local/bin/threaded-agent
 threaded-agent -c "import threading,time; [threading.Thread(target=time.sleep,args=(4,)).start() for _ in range(4)]; time.sleep(4)" &
 sleep 0.5
 $B watch --port 7878 --data-dir /tmp/sentinel > /tmp/watch.log 2>&1 &
+WATCH=$!
+watchdog "$WATCH" &
+DOG=$!
 sleep 2
 cat /tmp/watch.log
 # Mounted after Sentinel started.
@@ -89,7 +123,7 @@ check "the agent finished once resumed" '! kill -0 $AGENT 2>/dev/null'
 check "the agent got past the pause" 'grep -q after-pause /tmp/agent.log'
 check "the block rule refused the agent the secret" 'grep -q "exit=1" /tmp/agent.log && ! grep -q "top secret" /tmp/agent.log'
 echo "== checks"
-python3 - "${H#Cookie: }" <<'PY'
+python3 - "$SECRET" <<'PY'
 import json, sys, urllib.request
 
 cookie = sys.argv[1]
@@ -128,6 +162,6 @@ if "Threaded agent" in sessions:
 sys.exit(1 if fails else 0)
 PY
 [ $? -eq 0 ] || FAILS=$((FAILS + 1))
-kill %1; sleep 1; tail -3 /tmp/watch.log
+kill "$DOG" "$WATCH" 2>/dev/null; sleep 1; tail -3 /tmp/watch.log
 echo "== $FAILS failed"
 exit "$FAILS"
