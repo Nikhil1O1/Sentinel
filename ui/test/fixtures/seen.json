@@ -179,7 +179,7 @@
             "changed": 0,
             "children": [],
             "covered": {
-              "action": "alert",
+              "action": "pause",
               "rule": "Cloud credentials"
             },
             "file": {
@@ -218,7 +218,7 @@
           }
         ],
         "covered": {
-          "action": "alert",
+          "action": "pause",
           "rule": "Cloud credentials"
         },
         "file": null,
@@ -260,7 +260,7 @@
             "changed": 0,
             "children": [],
             "covered": {
-              "action": "alert",
+              "action": "pause",
               "rule": "SSH keys"
             },
             "file": {
@@ -299,7 +299,7 @@
           }
         ],
         "covered": {
-          "action": "alert",
+          "action": "pause",
           "rule": "SSH keys"
         },
         "file": null,

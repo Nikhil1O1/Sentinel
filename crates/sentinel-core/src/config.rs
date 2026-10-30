@@ -37,11 +37,13 @@ pub struct ConfigFile {
     /// extending them.
     #[serde(default)]
     pub replace_defaults: bool,
-    /// `strict` pauses a session that touches the most sensitive built-in
-    /// paths (SSH keys, `.env` files, private keys, cloud credentials) or
-    /// runs a file it just downloaded, instead of only alerting. Rules of
-    /// your own keep the action you give them. With `replace_defaults` there
-    /// are no built-in paths left, so it only affects downloaded code.
+    /// By default a session that touches the most sensitive built-in paths
+    /// (SSH keys, `.env` files, private keys, cloud credentials) is paused.
+    /// `strict` also pauses one that runs a file it just downloaded, blocks
+    /// changes to agent and Sentinel settings and pauses changes to
+    /// persistence points; `relaxed` only alerts, as before. Rules of your
+    /// own keep the action you give them. With `replace_defaults` there are
+    /// no built-in paths left, so it only affects downloaded code.
     #[serde(default)]
     pub preset: Preset,
     #[serde(default, rename = "agent")]
@@ -69,11 +71,22 @@ pub struct NetworkConfig {
 #[serde(rename_all = "snake_case")]
 pub enum Preset {
     /// Built-in rules only alert.
+    Relaxed,
+    /// The secrets (keys, `.env` files, cloud credentials) pause the session.
     #[default]
     Standard,
-    /// The sensitive built-in rules pause the session.
+    /// Also pauses on a downloaded file being run, blocks changes to agent
+    /// and Sentinel settings and pauses on persistence points.
     Strict,
 }
+
+/// Built-in rules that `standard` raises from alert, and to what.
+const STANDARD_RULES: &[(&str, RuleAction)] = &[
+    ("SSH keys", RuleAction::Pause),
+    ("Environment files", RuleAction::Pause),
+    ("Private keys", RuleAction::Pause),
+    ("Cloud credentials", RuleAction::Pause),
+];
 
 /// Built-in rules that `strict` raises from alert, and to what.
 const STRICT_RULES: &[(&str, RuleAction)] = &[
@@ -168,7 +181,7 @@ fn protect_writes(name: &str, paths: &[&str]) -> ProtectRule {
     }
 }
 
-/// All alert; `strict` raises some (see [`STRICT_RULES`]).
+/// All alert; the preset raises some (see [`STANDARD_RULES`], [`STRICT_RULES`]).
 fn default_protect() -> Vec<ProtectRule> {
     vec![
         // An agent that can rewrite its own hook or Sentinel's config can
@@ -441,11 +454,14 @@ impl Config {
         } else {
             (default_agents(), default_protect(), default_ignore())
         };
-        if file.preset == Preset::Strict {
-            for rule in &mut protect {
-                if let Some(&(_, action)) = STRICT_RULES.iter().find(|(n, _)| *n == rule.name) {
-                    rule.action = action;
-                }
+        let raised = match file.preset {
+            Preset::Relaxed => &[][..],
+            Preset::Standard => STANDARD_RULES,
+            Preset::Strict => STRICT_RULES,
+        };
+        for rule in &mut protect {
+            if let Some(&(_, action)) = raised.iter().find(|(n, _)| *n == rule.name) {
+                rule.action = action;
             }
         }
         agents.extend(file.agents.iter().cloned());
@@ -492,7 +508,7 @@ impl Config {
             .collect::<Result<_, ConfigError>>()?;
         let ignore = glob_set("ignore", &ignore, &home)?;
         let download_run = match file.preset {
-            Preset::Standard => RuleAction::Alert,
+            Preset::Relaxed | Preset::Standard => RuleAction::Alert,
             Preset::Strict => RuleAction::Pause,
         };
         Ok(Self {
@@ -1102,6 +1118,58 @@ mod tests {
     }
 
     #[test]
+    fn secrets_pause_by_default_and_relaxed_only_alerts() {
+        let relaxed: ConfigFile = toml::from_str("preset = \"relaxed\"").unwrap();
+        let relaxed = Config::compile(relaxed, HOME).unwrap();
+        let standard = Config::defaults(HOME).unwrap();
+        assert_eq!(standard.effective.preset, Preset::Standard);
+        for path in [
+            "/Users/me/.ssh/id_ed25519",
+            "/Users/me/app/.env",
+            "/Users/me/app/.env.local",
+            "/Users/me/certs/site.pem",
+            "/Users/me/.aws/credentials",
+        ] {
+            let action = |c: &Config| c.protected(path, AccessKind::Read).unwrap().action;
+            assert_eq!(action(&standard), RuleAction::Pause, "{path}");
+            assert_eq!(action(&relaxed), RuleAction::Alert, "{path}");
+        }
+        // Examples, public keys and the rest of the defaults are as before.
+        for path in [
+            "/Users/me/app/.env.example",
+            "/Users/me/.ssh/id_ed25519.pub",
+        ] {
+            assert_eq!(standard.protected(path, AccessKind::Read), None, "{path}");
+        }
+        for path in [
+            "/Users/me/.npmrc",
+            "/Users/me/Library/Keychains/login.keychain-db",
+        ] {
+            let hit = standard.protected(path, AccessKind::Read).unwrap();
+            assert_eq!(hit.action, RuleAction::Alert, "{path}");
+        }
+        // Only strict also pauses a run of a downloaded file, blocks settings
+        // changes and pauses persistence points.
+        assert_eq!(standard.download_run_action(), RuleAction::Alert);
+        assert_eq!(relaxed.download_run_action(), RuleAction::Alert);
+        let settings = "/Users/me/.claude/settings.json";
+        assert_eq!(
+            standard
+                .protected(settings, AccessKind::Write)
+                .unwrap()
+                .action,
+            RuleAction::Alert
+        );
+        assert_eq!(
+            standard
+                .protected("/Users/me/.zshrc", AccessKind::Write)
+                .unwrap()
+                .action,
+            RuleAction::Alert
+        );
+    }
+
+    #[test]
     fn strict_preset_pauses_the_sensitive_defaults() {
         let strict: ConfigFile = toml::from_str("preset = \"strict\"").unwrap();
         let c = Config::compile(strict, HOME).unwrap();
@@ -1133,13 +1201,15 @@ mod tests {
             .iter()
             .any(|r| r.name == "SSH keys" && r.action == RuleAction::Pause));
 
+        // Without the preset the secrets pause too, and only strict goes
+        // further.
         let standard = Config::defaults(HOME).unwrap();
         assert_eq!(
             standard
                 .protected("/Users/me/.ssh/id_ed25519", AccessKind::Read)
                 .unwrap()
                 .action,
-            RuleAction::Alert
+            RuleAction::Pause
         );
         assert_eq!(standard.download_run_action(), RuleAction::Alert);
     }
@@ -1206,13 +1276,26 @@ mod tests {
 
     #[test]
     fn authorized_keys_is_persistence_when_written() {
-        let rule = |k| {
-            config()
-                .protected("/Users/me/.ssh/authorized_keys", k)
+        let relaxed: ConfigFile = toml::from_str("preset = \"relaxed\"").unwrap();
+        let relaxed = Config::compile(relaxed, HOME).unwrap();
+        let rule = |c: &Config, k| {
+            c.protected("/Users/me/.ssh/authorized_keys", k)
                 .map(|h| h.rule)
         };
-        assert_eq!(rule(AccessKind::Write).as_deref(), Some("Persistence"));
-        assert_eq!(rule(AccessKind::Read).as_deref(), Some("SSH keys"));
+        // Among rules that only alert, the first listed is the one reported.
+        assert_eq!(
+            rule(&relaxed, AccessKind::Write).as_deref(),
+            Some("Persistence")
+        );
+        assert_eq!(
+            rule(&relaxed, AccessKind::Read).as_deref(),
+            Some("SSH keys")
+        );
+        // By default the SSH rule pauses, which is stricter, so it is reported.
+        assert_eq!(
+            rule(&config(), AccessKind::Write).as_deref(),
+            Some("SSH keys")
+        );
     }
 
     #[test]

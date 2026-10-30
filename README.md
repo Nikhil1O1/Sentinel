@@ -61,8 +61,9 @@ Patterns always use `/`, also on Windows (`C:/work/**`):
 
 ```toml
 ignore = ["~/scratch/**"]   # top-level keys come before any [[table]]
-preset = "strict"           # built-in SSH key, .env, private key and cloud
-                            # credential rules pause the tool instead of alerting
+preset = "strict"           # "standard" (default): the built-in SSH key, .env, private
+                            # key and cloud credential rules pause the tool;
+                            # "relaxed": they only alert; "strict": see below
 
 [[protect]]
 name = "Client work"
@@ -83,9 +84,12 @@ match = ["my-agent"]    # program name, or a glob over the full path
 allow = ["*.corp.example"]   # hosts `sentinel run` always lets through
 ```
 
-`strict` also pauses a session that runs a file it just downloaded with `curl`
-or `wget`; without it that is an alert. Rules you write keep the action you
-give them.
+By default, a session that reads or changes an SSH key, a `.env` file, a
+private key or a cloud credential file is paused until you decide;
+`preset = "relaxed"` makes those alerts again. `strict` also pauses a session
+that runs a file it just downloaded with `curl` or `wget` (otherwise an alert),
+blocks changes to agent and Sentinel settings and pauses changes to persistence
+points. Rules you write keep the action you give them.
 
 Two built-in rules only count changes. **Agent and Sentinel settings**
 (`~/.claude/settings*.json`, `~/.codex/hooks.json`, `~/.config/sentinel/**`,

@@ -1525,7 +1525,7 @@ for reads); block rules deny both."#
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sentinel_core::config::{ConfigFile, ProtectRule};
+    use sentinel_core::config::{ConfigFile, Preset, ProtectRule};
 
     fn config() -> Config {
         let file = ConfigFile {
@@ -1545,6 +1545,7 @@ mod tests {
                     action: RuleAction::Block,
                 },
             ],
+            preset: Preset::Relaxed,
             ..Default::default()
         };
         Config::compile(file, "/Users/me").unwrap()
@@ -1890,6 +1891,7 @@ mod tests {
                 rule("SSH keys", "~/.ssh/**", RuleAction::Alert),
                 rule("Client work", "~/clients/**", RuleAction::Pause),
             ],
+            preset: Preset::Relaxed,
             ..Default::default()
         };
         Config::compile(file, "/Users/me").unwrap()

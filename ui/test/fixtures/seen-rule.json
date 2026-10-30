@@ -1,6 +1,6 @@
 {
   "covered": {
-    "action": "alert",
+    "action": "pause",
     "rule": "Cloud credentials"
   },
   "is_dir": true,

@@ -102,7 +102,7 @@ export interface HeldConnection {
 export interface Rules {
   home: string;
   replace_defaults: boolean;
-  preset: "standard" | "strict";
+  preset: "relaxed" | "standard" | "strict";
   agent: { name: string; match: string[] }[];
   protect: { name: string; paths: string[]; except: string[]; action: RuleAction; kinds?: AccessKind[] }[];
   ignore: string[];

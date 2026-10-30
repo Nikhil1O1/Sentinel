@@ -87,12 +87,19 @@ fn what_the_agent_and_its_shell_did_is_counted_per_path() {
 }
 
 #[test]
-fn the_ssh_key_is_an_alert_by_default() {
-    let (engine, _, outputs) = run(Engine::new(Config::defaults(HOME).unwrap()));
+fn the_ssh_key_is_an_alert_with_the_relaxed_preset() {
+    let relaxed: ConfigFile = toml::from_str("preset = \"relaxed\"").unwrap();
+    let (engine, _, outputs) = run(Engine::new(Config::compile(relaxed, HOME).unwrap()));
     let s = engine.sessions().next().unwrap();
     assert_eq!(s.summary().alerts, 1);
     assert!(s.paused.is_none());
     assert!(outputs.iter().all(|o| o.freeze.is_none()), "alert only");
+}
+
+#[test]
+fn the_ssh_key_pauses_the_agent_by_default() {
+    let (_, _, outputs) = run(Engine::new(Config::defaults(HOME).unwrap()));
+    assert_eq!(outputs.iter().filter(|o| o.freeze.is_some()).count(), 1);
 }
 
 #[test]

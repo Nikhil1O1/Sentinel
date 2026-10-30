@@ -1,15 +1,17 @@
 //! Synthetic activity for trying the UI without root or a real agent.
 //! Everything here is made up: fake pids, a fake home, no real files.
 
-use sentinel_core::config::{ConfigFile, ProtectRule};
+use sentinel_core::config::{ConfigFile, Preset, ProtectRule};
 use sentinel_model::{now_ms, AccessKind, RuleAction};
 use sentinel_sensor::SensorEvent;
 
 pub const HOME: &str = "/Users/demo";
 
-/// The demo adds one pause rule so the paused state can be seen.
+/// The demo adds one pause rule so the paused state can be seen, and keeps
+/// the built-in secrets to alerts so only that session pauses.
 pub fn config_file() -> ConfigFile {
     ConfigFile {
+        preset: Preset::Relaxed,
         protect: vec![ProtectRule {
             name: "Client contracts".into(),
             paths: vec!["~/clients/**".into()],

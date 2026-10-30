@@ -29,9 +29,10 @@ It runs on your machine only. Nothing is uploaded.
 4. **Downloaded code.** Done. When an AI tool downloads something and runs it
    (the way a tampered model can get a machine to hand over its secrets), the
    agent hooks ask first, and the live view raises an alert when a session
-   runs a file it just downloaded. A one-line "strict" setting turns the
-   sensitive built-in alerts (SSH keys, `.env` files, private keys, cloud
-   credentials) and that alert into pauses.
+   runs a file it just downloaded. The sensitive built-ins (SSH keys, `.env`
+   files, private keys, cloud credentials) pause the session by default; a
+   one-line "strict" setting also turns that alert into a pause, and "relaxed"
+   makes the secrets alerts again.
 5. **Launching agents through Sentinel (macOS).** Done. `sentinel run --
    claude` starts the agent so that its only way onto the network is a local
    proxy Sentinel runs, which shows every host it connects to and, in strict
@@ -101,12 +102,14 @@ destination is checked as a create. The page's "which rule covers this" ignores
 kinds. The hook takes a tool's paths as writes when its name says it writes
 (`Write`, `Edit`, `replace`, ...) and a shell command's as reads.
 
-`preset = "strict"` raises the actions of the "SSH keys", "Environment files",
-"Private keys" and "Cloud credentials" built-ins from alert to pause, "Persistence"
-to pause and "Agent and Sentinel settings" to block (rules in the config file
-keep their own), and makes "Downloaded code run" a pause. With
-`replace_defaults` there are no built-ins to raise, so it only affects that
-rule. Write-only `block` rules aren't sandbox paths for `sentinel run`, whose
+The built-ins start as alerts, and `preset` raises some of them. `standard`
+(the default) makes "SSH keys", "Environment files", "Private keys" and "Cloud
+credentials" pause, so a session that reads one is frozen until you decide;
+`relaxed` leaves them alerts. `strict` does that and also makes "Persistence" a
+pause and "Agent and Sentinel settings" a block, and makes "Downloaded code run"
+a pause (rules in the config file keep their own action). With
+`replace_defaults` there are no built-ins to raise, so a preset only affects
+"Downloaded code run". Write-only `block` rules aren't sandbox paths for `sentinel run`, whose
 denies stop reads too.
 
 ### Downloaded code

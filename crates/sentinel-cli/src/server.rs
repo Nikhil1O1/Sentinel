@@ -696,7 +696,12 @@ mod tests {
 
     /// The app and its cookie secret.
     fn app() -> (Router, AppState) {
-        let engine = Engine::new(Config::defaults("/Users/me").unwrap());
+        // Alerts only, so that a read of a secret doesn't pause the session.
+        let relaxed = sentinel_core::config::ConfigFile {
+            preset: sentinel_core::config::Preset::Relaxed,
+            ..Default::default()
+        };
+        let engine = Engine::new(Config::compile(relaxed, "/Users/me").unwrap());
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let state = AppState::new(Hub::new(engine, "demo", false), 7878, rx);
         (router(state.clone()), state)

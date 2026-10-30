@@ -1465,16 +1465,38 @@ mod tests {
     }
 
     #[test]
+    fn secrets_pause_the_session_by_default() {
+        let mut e = engine();
+        start_claude(&mut e);
+        for (n, path) in [
+            "/Users/me/code/app/.env",
+            "/Users/me/.ssh/id_rsa",
+            "/Users/me/.aws/credentials",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut e = engine();
+            start_claude(&mut e);
+            let out = e.handle(&file(1_200 + n as i64, 100, AccessKind::Read, path));
+            assert!(out.freeze.is_some(), "{path}");
+        }
+        // An example file is not a secret.
+        let out = e.handle(&file(
+            1_500,
+            100,
+            AccessKind::Read,
+            "/Users/me/code/app/.env.example",
+        ));
+        assert!(out.freeze.is_none());
+    }
+
+    #[test]
     fn protected_access_alerts_and_pause_rules_request_a_freeze() {
         let mut e = engine();
         let id = start_claude(&mut e);
-        let out = e.handle(&file(
-            1_200,
-            100,
-            AccessKind::Read,
-            "/Users/me/code/app/.env",
-        ));
-        assert!(out.freeze.is_none(), "default rules only alert");
+        let out = e.handle(&file(1_200, 100, AccessKind::Read, "/Users/me/.npmrc"));
+        assert!(out.freeze.is_none(), "this default rule only alerts");
         let out = e.handle(&file(
             1_300,
             100,
@@ -1489,8 +1511,8 @@ mod tests {
         let s = e.session(&id).unwrap();
         assert_eq!(s.alerts.len(), 2);
         assert_eq!(
-            s.paths["/Users/me/code/app/.env"].protected.as_deref(),
-            Some("Environment files")
+            s.paths["/Users/me/.npmrc"].protected.as_deref(),
+            Some("Registry and git tokens")
         );
         assert!(s.paused.is_some());
         // Already frozen: no second request.

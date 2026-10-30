@@ -7,7 +7,7 @@
       "pid": 100,
       "process": "claude",
       "protected": {
-        "action": "alert",
+        "action": "pause",
         "rule": "Cloud credentials"
       },
       "session_id": "00000000-0000-7000-8000-000000000002",
@@ -21,7 +21,7 @@
       "pid": 100,
       "process": "claude",
       "protected": {
-        "action": "alert",
+        "action": "pause",
         "rule": "SSH keys"
       },
       "refused": true,
@@ -223,7 +223,7 @@
       "pid": 100,
       "process": "claude",
       "protected": {
-        "action": "alert",
+        "action": "pause",
         "rule": "SSH keys"
       },
       "refused": true,
@@ -249,7 +249,7 @@
       "pid": 100,
       "process": "claude",
       "protected": {
-        "action": "alert",
+        "action": "pause",
         "rule": "Cloud credentials"
       },
       "session_id": "00000000-0000-7000-8000-000000000002",

@@ -161,7 +161,7 @@
       ]
     },
     {
-      "action": "alert",
+      "action": "pause",
       "except": [
         "~/.ssh/known_hosts*",
         "~/.ssh/config",
@@ -173,7 +173,7 @@
       ]
     },
     {
-      "action": "alert",
+      "action": "pause",
       "except": [],
       "name": "Cloud credentials",
       "paths": [
@@ -185,7 +185,7 @@
       ]
     },
     {
-      "action": "alert",
+      "action": "pause",
       "except": [
         "**/.env.example",
         "**/.env.sample",
@@ -198,7 +198,7 @@
       ]
     },
     {
-      "action": "alert",
+      "action": "pause",
       "except": [
         "**/node_modules/**",
         "**/site-packages/**",
