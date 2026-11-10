@@ -189,6 +189,13 @@ impl Proxy {
             Err(why) => return respond(&mut client, 400, "Bad Request", why).await,
         };
         let target = target_string(&request.host, request.port);
+        // The agent hook saying the session touched a protected file. Anything
+        // inside the sandbox can send this, which is fine: it only ever makes
+        // the proxy ask more.
+        if normalize(&request.host) == LOCK_HOST {
+            self.policy().lock();
+            return respond(&mut client, 200, "OK", "unknown hosts are held from now on").await;
+        }
         if names_this_machine(&request.host) {
             return respond(&mut client, 403, "Forbidden", LOCAL_REFUSAL).await;
         }
@@ -273,6 +280,10 @@ impl Proxy {
         Ok(())
     }
 }
+
+/// A request for this name isn't forwarded: it tells the proxy to start
+/// holding unknown hosts ([`HostPolicy::lock`]). `.invalid` never resolves.
+pub const LOCK_HOST: &str = "lock.sentinel.invalid";
 
 /// What the proxy says to a request for this machine.
 const LOCAL_REFUSAL: &str =

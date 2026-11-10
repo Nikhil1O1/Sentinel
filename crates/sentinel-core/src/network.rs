@@ -140,6 +140,16 @@ impl HostPolicy {
         self.seen.insert(host)
     }
 
+    /// From now on hold every host that isn't known, the ones already used
+    /// included: the session has touched something protected, so where it
+    /// connects next matters. True if that changed anything.
+    pub fn lock(&mut self) -> bool {
+        let changed = !self.hold_unknown || !self.seen.is_empty();
+        self.hold_unknown = true;
+        self.seen.clear();
+        changed
+    }
+
     /// Record that the user refused `host`; it is refused without asking
     /// again for the rest of the run.
     pub fn note_refused(&mut self, host: &str) {
@@ -257,6 +267,24 @@ mod tests {
         // Allowing it later (e.g. from the UI) lifts the refusal.
         p.note_used("evil.example");
         assert_eq!(p.decide("evil.example"), Decision::Pass);
+    }
+
+    #[test]
+    fn a_lock_holds_unknown_hosts_even_ones_already_used() {
+        let mut p = HostPolicy::new(&[], false);
+        p.note_used("example.com");
+        assert_eq!(p.decide("example.com"), Decision::Pass);
+        assert!(p.lock());
+        assert_eq!(p.decide("example.com"), Decision::Hold);
+        assert_eq!(p.decide("new.example"), Decision::Hold);
+        assert_eq!(p.decide("api.anthropic.com"), Decision::Pass);
+        assert!(!p.lock(), "a second lock changes nothing");
+        p.note_used("example.com");
+        assert_eq!(
+            p.decide("example.com"),
+            Decision::Pass,
+            "once allowed, it passes"
+        );
     }
 }
 

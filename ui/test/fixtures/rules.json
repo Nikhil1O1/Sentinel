@@ -48,6 +48,43 @@
     },
     {
       "match": [
+        "**/@github/copilot/**"
+      ],
+      "name": "Copilot CLI"
+    },
+    {
+      "match": [
+        "**/@sourcegraph/amp/**"
+      ],
+      "name": "Amp"
+    },
+    {
+      "match": [
+        "qwen",
+        "**/@qwen-code/qwen-code/**"
+      ],
+      "name": "Qwen Code"
+    },
+    {
+      "match": [
+        "cline"
+      ],
+      "name": "Cline"
+    },
+    {
+      "match": [
+        "crush"
+      ],
+      "name": "Crush"
+    },
+    {
+      "match": [
+        "droid"
+      ],
+      "name": "Droid"
+    },
+    {
+      "match": [
         "/Applications/ChatGPT.app/**"
       ],
       "name": "ChatGPT"
@@ -125,7 +162,37 @@
         "~/.codex/config.toml",
         "**/.codex/config.toml",
         "~/.codex/hooks.json",
-        "**/.codex/hooks.json"
+        "**/.codex/hooks.json",
+        "**/.mcp.json",
+        "~/.cursor/mcp.json",
+        "**/.cursor/mcp.json",
+        "~/Library/Application Support/Claude/claude_desktop_config.json",
+        "~/AppData/Roaming/Claude/claude_desktop_config.json"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "kinds": [
+        "write",
+        "create",
+        "delete",
+        "rename"
+      ],
+      "name": "Agent instructions",
+      "paths": [
+        "**/CLAUDE.md",
+        "**/CLAUDE.local.md",
+        "**/AGENTS.md",
+        "**/GEMINI.md",
+        "**/.cursorrules",
+        "**/.cursor/rules/**",
+        "**/.windsurfrules",
+        "**/.github/copilot-instructions.md",
+        "**/.claude/skills/**",
+        "**/.claude/commands/**",
+        "**/.claude/agents/**",
+        "~/.codex/prompts/**"
       ]
     },
     {
@@ -146,6 +213,18 @@
         "~/.zshrc",
         "~/.zshenv",
         "~/.zprofile",
+        "~/.zlogin",
+        "~/.zlogout",
+        "~/.bash_logout",
+        "~/.ssh/rc",
+        "~/.gitconfig",
+        "~/.config/git/config",
+        "**/.envrc",
+        "**/.vscode/tasks.json",
+        "/etc/cron.d/**",
+        "/etc/crontab",
+        "/var/spool/cron/**",
+        "/var/at/tabs/**",
         "~/.config/fish/**",
         "~/.ssh/config",
         "~/.ssh/authorized_keys",
@@ -181,7 +260,12 @@
         "~/.config/gcloud/**",
         "~/.azure/**",
         "~/.kube/config",
-        "~/.docker/config.json"
+        "~/.docker/config.json",
+        "~/.terraform.d/credentials.tfrc.json",
+        "~/.vault-token",
+        "~/.config/doctl/config.yaml",
+        "~/.fly/config.yml",
+        "~/.oci/**"
       ]
     },
     {
@@ -213,7 +297,11 @@
         "**/*.pfx",
         "**/id_rsa",
         "**/id_ed25519",
-        "**/id_ecdsa"
+        "**/id_ecdsa",
+        "**/id_dsa",
+        "**/*.ppk",
+        "**/*.jks",
+        "**/*.keystore"
       ]
     },
     {
@@ -225,7 +313,13 @@
         "~/.pypirc",
         "~/.netrc",
         "~/.git-credentials",
-        "~/.config/gh/hosts.yml"
+        "~/.config/gh/hosts.yml",
+        "~/.cargo/credentials",
+        "~/.cargo/credentials.toml",
+        "~/.gem/credentials",
+        "~/.m2/settings.xml",
+        "~/.gradle/gradle.properties",
+        "~/.composer/auth.json"
       ]
     },
     {
@@ -236,7 +330,38 @@
         "~/Library/Keychains/**",
         "~/.local/share/keyrings/**",
         "~/.password-store/**",
-        "~/.gnupg/**"
+        "~/.gnupg/**",
+        "**/*.kdbx"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "name": "Shell history",
+      "paths": [
+        "~/.bash_history",
+        "~/.zsh_history",
+        "~/.local/share/fish/fish_history",
+        "~/.psql_history",
+        "~/.mysql_history",
+        "~/.python_history",
+        "~/.node_repl_history",
+        "~/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/**"
+      ]
+    },
+    {
+      "action": "alert",
+      "except": [],
+      "name": "Crypto wallets",
+      "paths": [
+        "~/.bitcoin/**",
+        "~/Library/Application Support/Bitcoin/**",
+        "~/.ethereum/keystore/**",
+        "~/Library/Ethereum/keystore/**",
+        "~/.config/solana/**",
+        "~/.electrum/**",
+        "~/Library/Application Support/Exodus/**",
+        "~/AppData/Roaming/Exodus/**"
       ]
     },
     {

@@ -54,6 +54,35 @@ pub struct ConfigFile {
     pub ignore: Vec<String>,
     #[serde(default)]
     pub network: NetworkConfig,
+    #[serde(default, skip_serializing_if = "HookConfig::is_default")]
+    pub hook: HookConfig,
+}
+
+/// How the agent hooks behave beyond the protected rules.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookConfig {
+    /// Once a session has touched a protected file, or a tool handed it text
+    /// written to steer it, ask before a call that can send data to a host
+    /// that isn't trusted (the built-in hosts and `[network] allow`).
+    #[serde(default = "yes")]
+    pub send_lock: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for HookConfig {
+    fn default() -> Self {
+        Self { send_lock: true }
+    }
+}
+
+impl HookConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// What an agent started with `sentinel run` may reach.
@@ -95,6 +124,7 @@ const STRICT_RULES: &[(&str, RuleAction)] = &[
     ("Private keys", RuleAction::Pause),
     ("Cloud credentials", RuleAction::Pause),
     ("Agent and Sentinel settings", RuleAction::Block),
+    ("Agent instructions", RuleAction::Pause),
     ("Persistence", RuleAction::Pause),
 ];
 
@@ -153,6 +183,14 @@ fn default_agents() -> Vec<AgentRule> {
         AgentRule::from_raw("Cursor Agent", &["cursor-agent"]),
         AgentRule::from_raw("Aider", &["aider"]),
         AgentRule::from_raw("opencode", &["opencode"]),
+        // By where they are installed: `copilot` and `amp` are also the
+        // names of unrelated programs.
+        AgentRule::from_raw("Copilot CLI", &["**/@github/copilot/**"]),
+        AgentRule::from_raw("Amp", &["**/@sourcegraph/amp/**"]),
+        AgentRule::from_raw("Qwen Code", &["qwen", "**/@qwen-code/qwen-code/**"]),
+        AgentRule::from_raw("Cline", &["cline"]),
+        AgentRule::from_raw("Crush", &["crush"]),
+        AgentRule::from_raw("Droid", &["droid"]),
         AgentRule::from_raw("ChatGPT", &["/Applications/ChatGPT.app/**"]),
         AgentRule::from_raw("Claude", &["/Applications/Claude.app/**"]),
     ]
@@ -203,6 +241,33 @@ fn default_protect() -> Vec<ProtectRule> {
                 "**/.codex/config.toml",
                 "~/.codex/hooks.json",
                 "**/.codex/hooks.json",
+                // The MCP servers an agent starts: a new entry is a program
+                // it will run and take instructions from.
+                "**/.mcp.json",
+                "~/.cursor/mcp.json",
+                "**/.cursor/mcp.json",
+                "~/Library/Application Support/Claude/claude_desktop_config.json",
+                "~/AppData/Roaming/Claude/claude_desktop_config.json",
+            ],
+        ),
+        // What an agent is told at the start of every session, and the
+        // skills and commands it can call: text planted here steers later
+        // sessions.
+        protect_writes(
+            "Agent instructions",
+            &[
+                "**/CLAUDE.md",
+                "**/CLAUDE.local.md",
+                "**/AGENTS.md",
+                "**/GEMINI.md",
+                "**/.cursorrules",
+                "**/.cursor/rules/**",
+                "**/.windsurfrules",
+                "**/.github/copilot-instructions.md",
+                "**/.claude/skills/**",
+                "**/.claude/commands/**",
+                "**/.claude/agents/**",
+                "~/.codex/prompts/**",
             ],
         ),
         protect_writes(
@@ -215,6 +280,21 @@ fn default_protect() -> Vec<ProtectRule> {
                 "~/.zshrc",
                 "~/.zshenv",
                 "~/.zprofile",
+                "~/.zlogin",
+                "~/.zlogout",
+                "~/.bash_logout",
+                "~/.ssh/rc",
+                // Git runs the programs these name (hooks path, pager,
+                // ssh command, aliases).
+                "~/.gitconfig",
+                "~/.config/git/config",
+                // Run when the folder is entered or opened.
+                "**/.envrc",
+                "**/.vscode/tasks.json",
+                "/etc/cron.d/**",
+                "/etc/crontab",
+                "/var/spool/cron/**",
+                "/var/at/tabs/**",
                 "~/.config/fish/**",
                 "~/.ssh/config",
                 "~/.ssh/authorized_keys",
@@ -242,6 +322,11 @@ fn default_protect() -> Vec<ProtectRule> {
                 "~/.azure/**",
                 "~/.kube/config",
                 "~/.docker/config.json",
+                "~/.terraform.d/credentials.tfrc.json",
+                "~/.vault-token",
+                "~/.config/doctl/config.yaml",
+                "~/.fly/config.yml",
+                "~/.oci/**",
             ],
             &[],
         ),
@@ -259,6 +344,10 @@ fn default_protect() -> Vec<ProtectRule> {
                 "**/id_rsa",
                 "**/id_ed25519",
                 "**/id_ecdsa",
+                "**/id_dsa",
+                "**/*.ppk",
+                "**/*.jks",
+                "**/*.keystore",
             ],
             // Certificate bundles that tools read on every run.
             &[
@@ -277,6 +366,12 @@ fn default_protect() -> Vec<ProtectRule> {
                 "~/.netrc",
                 "~/.git-credentials",
                 "~/.config/gh/hosts.yml",
+                "~/.cargo/credentials",
+                "~/.cargo/credentials.toml",
+                "~/.gem/credentials",
+                "~/.m2/settings.xml",
+                "~/.gradle/gradle.properties",
+                "~/.composer/auth.json",
             ],
             &[],
         ),
@@ -287,6 +382,36 @@ fn default_protect() -> Vec<ProtectRule> {
                 "~/.local/share/keyrings/**",
                 "~/.password-store/**",
                 "~/.gnupg/**",
+                "**/*.kdbx",
+            ],
+            &[],
+        ),
+        // Commands typed with a password or token in them stay here.
+        protect(
+            "Shell history",
+            &[
+                "~/.bash_history",
+                "~/.zsh_history",
+                "~/.local/share/fish/fish_history",
+                "~/.psql_history",
+                "~/.mysql_history",
+                "~/.python_history",
+                "~/.node_repl_history",
+                "~/AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/**",
+            ],
+            &[],
+        ),
+        protect(
+            "Crypto wallets",
+            &[
+                "~/.bitcoin/**",
+                "~/Library/Application Support/Bitcoin/**",
+                "~/.ethereum/keystore/**",
+                "~/Library/Ethereum/keystore/**",
+                "~/.config/solana/**",
+                "~/.electrum/**",
+                "~/Library/Application Support/Exodus/**",
+                "~/AppData/Roaming/Exodus/**",
             ],
             &[],
         ),
@@ -474,6 +599,7 @@ impl Config {
             protect: protect.clone(),
             ignore: ignore.clone(),
             network: file.network.clone(),
+            hook: file.hook.clone(),
         };
 
         let agents = agents

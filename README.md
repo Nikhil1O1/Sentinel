@@ -91,13 +91,27 @@ that runs a file it just downloaded with `curl` or `wget` (otherwise an alert),
 blocks changes to agent and Sentinel settings and pauses changes to persistence
 points. Rules you write keep the action you give them.
 
-Two built-in rules only count changes. **Agent and Sentinel settings**
+Three built-in rules only count changes. **Agent and Sentinel settings**
 (`~/.claude/settings*.json`, `~/.codex/hooks.json`, `~/.config/sentinel/**`,
-…) guards the files that could switch Sentinel or an agent's hook off; strict
-**blocks** changes to them. **Persistence** (shell startup files,
-`~/.ssh/authorized_keys`, launch agents, systemd user units, the Windows
-Startup folder, git hooks) is where code goes to run again later; strict
-**pauses** on changes. Both alert otherwise. Run `sentinel rules` to see
+…) guards the files that could switch Sentinel or an agent's hook off, and the
+MCP server lists (`.mcp.json`, Cursor's `mcp.json`, Claude Desktop's config);
+strict **blocks** changes to them. **Agent instructions** (`CLAUDE.md`,
+`AGENTS.md`, `GEMINI.md`, `.cursorrules`, Claude Code skills, commands and
+subagents) is text every later session starts from; strict **pauses** on
+changes. **Persistence** (shell startup and logout files, `~/.gitconfig`,
+`~/.ssh/authorized_keys` and `rc`, launch agents, systemd user units, cron,
+the Windows Startup folder, git hooks, `.envrc`, `.vscode/tasks.json`) is
+where code goes to run again later; strict **pauses** on changes, and the
+hooks ask about them under `standard` too. All alert in the watcher
+otherwise.
+
+Other built-ins: shell history, crypto wallets, password-manager databases
+(`*.kdbx`), more registry tokens (Cargo, RubyGems, Maven, Gradle, Composer)
+and cloud logins (Terraform, Vault, OCI, doctl, fly). Registry tokens,
+keychains, browser profiles, system and Windows credentials, shell history
+and wallets only alert in the watcher (programs read them all day), but a
+tool call that names one is asked about. So is one that reads an AI tool's
+own login (`~/.claude/.credentials.json`, `~/.codex/auth.json`, ...). Run `sentinel rules` to see
 everything in force.
 
 ## Launching an agent through Sentinel (network and block paths, macOS)
@@ -187,6 +201,59 @@ arguments that looks like a path; one that uploads or sends (`upload`, `send`,
 `post`, `email`, …) is sending the paths it is given, so those ask like `curl -d
 @file`, and one that only reads (`read`, `get`, `list`, …) may look at the
 guarded settings.
+
+Some commands are asked about although they name no protected file:
+
+- **Secrets that aren't files.** The environment sent anywhere (`env | curl
+  -d @- …`), a variable named like a secret (`$OPENAI_API_KEY`, `$..._TOKEN`)
+  given or piped to a network program (a token in a login header to a host
+  you trust passes), and commands that print a stored credential (`gh auth
+  token`, `aws configure export-credentials`, `security
+  find-generic-password`, `gcloud auth print-access-token`, `op read`,
+  `kubectl get secret -o …`, `git credential fill`, ...).
+- **Someone else's code.** A shell handed to a connection (`/dev/tcp`, `nc
+  -e`, `socat … exec:`), and packages from outside the usual registry (a URL,
+  a git repository or GitHub `user/repo`, another `--registry` or
+  `--index-url`, `cargo install --git`). Hosts you trust pass.
+- **Changes that outlast the session.** `crontab`, `launchctl load`,
+  `systemctl enable`, `schtasks /create`; git settings that name a program
+  (`core.hooksPath`, `core.sshCommand`, `core.fsmonitor`, `!` aliases,
+  `url.*.insteadOf`, ...); an agent adding an MCP server or extension to
+  itself (`claude mcp add`, `gemini extensions install`), or starting another
+  agent with its questions off (`--dangerously-skip-permissions`, `--yolo`).
+- **Sentinel being stopped.** `pkill sentinel`, `sentinel shims uninstall`.
+
+Paths are also found where they used to hide: variables the command sets
+itself (`d=.aws; cat ~/$d/credentials`), `~you/`, folders given to a
+container (`docker run -v ~:/h`), files read from git history (`git show
+HEAD:.env`), AppleScript's `do shell script`, paths a script builds from
+pieces (`expanduser('~') + '/.a' + 'ws/credentials'`), commands written as
+text (`echo 'cat ~/.aws/credentials' > run.sh`), and code written to a file
+that names a protected file and uses the network.
+
+### Between calls and after them
+
+Each hook call is its own process, so the hook keeps a little per session
+(in `~/.sentinel/hook/`, removed after two weeks). Once a session has read a
+protected file, or a tool has handed it text written to steer it, any later
+call that can send data to a host you haven't trusted (the built-in hosts
+and `[network] allow`) asks first: `curl`, `scp`, `nc`, `dig`, a gist, a URL
+in a tool's arguments, an MCP tool that sends. Under `sentinel run` the same
+moment also tells the proxy to hold every unknown host from then on, the ones
+the agent already used included. `[hook] send_lock = false` turns this off.
+
+With Claude Code's `PostToolUse` and `SessionStart` hooks (in `sentinel hook
+print-config claude-code`), Sentinel also looks at what tools return and at
+the project's `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` and `.cursorrules` for
+text written to steer the agent: wording addressed to an AI ("ignore previous
+instructions", "do not tell the user", chat-template markers), invisible
+Unicode tag characters, runs of zero-width characters and text-reordering
+characters. A finding is shown to you and told to the agent as untrusted
+data; it never blocks. It is a word list, not understanding: rephrased
+instructions get past it, and a page about prompt injection is flagged too.
+
+`print-config` gives the hook command with Sentinel's full path, so a program
+called `sentinel` earlier on the `PATH` can't answer in its place.
 
 Reading the files that guard Sentinel's checks (`cat ~/.claude/settings.json`,
 `jq`, `grep`, `ls`) passes; a command that could change one still asks.

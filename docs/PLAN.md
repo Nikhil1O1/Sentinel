@@ -376,6 +376,42 @@ has no read tool, so its reads are shell commands, `sed -n '1,200p' file`
 included among the ones that only read. A search that names a file (`rg x file`)
 covers that file, not the folder it runs in.
 
+### Hook: commands without a protected path, and session state
+`hook/risk.rs` asks about commands that name no protected file but give
+something away or let something in: the environment or a secret-named
+variable sent to a network program (a login header to a known host passes),
+programs that print a stored credential, a shell given to a connection,
+packages from outside the registry, `crontab`/`launchctl`/`systemctl
+enable`/`schtasks`, git settings that name a program, an agent adding an MCP
+server or extension or running another agent unattended, and stopping
+Sentinel. It also fills in variables a command sets itself, and supplies
+container mounts (`-v`, `--mount`) and `git show rev:path` paths to the path
+checks. "Known" hosts are `network::HostPolicy::is_known`: the built-ins
+plus `[network] allow`.
+
+`hook/state.rs` keeps marks per agent session (`session_id`, Cursor's
+`conversation_id`) in `~/.sentinel/hook/<id>.json`: the first protected read
+and the first sign of planted instructions. Marks are only added. A marked
+session's calls that can send data somewhere unknown ask (`[hook] send_lock`,
+default on). Under `sentinel run` (`SENTINEL_RUN` and a loopback
+`HTTP_PROXY`), a protected read also sends the proxy a request for
+`lock.sentinel.invalid`, which makes its policy hold every unknown host,
+already-used ones included. Anything in the sandbox can send that request; it
+only makes the proxy stricter.
+
+`hook/scan.rs` looks at text for planted instructions: a phrase list over
+lower-cased, whitespace-collapsed text, Unicode tag characters (4 or more),
+runs of 4 zero-width characters or 32 in all, and bidi controls. Claude
+Code's `PostToolUse` (over `tool_response`) and `SessionStart` (the
+instruction files in the working folder and home) use it; a finding becomes
+`systemMessage` plus `additionalContext` and a mark, never a block.
+
+In the hook, built-ins that only alert because programs read them constantly
+(`HOOK_ASK_RULES`: registry tokens, keychains, browser profiles, system and
+Windows credentials, shell history, wallets, and Persistence changes) are
+raised to pause unless `preset = "relaxed"`; AI tools' own login files are
+asked about the same way, with no watcher rule.
+
 ### Known gaps
 - Shell changes are the ones listed above. Not seen: what a script or program
   writes (`python3 build.py`, `make`), `git checkout`/`restore`/`apply`,
@@ -395,6 +431,17 @@ covers that file, not the folder it runs in.
   request per connection. Agents started by full path, desktop apps, and
   anything not started through `run` are unaffected; so is you running the agent
   without it.
+- The hook's injection scan is a phrase and character list: it misses
+  rephrased instructions and flags text that discusses them. Only Claude
+  Code sends tool results to a hook. Reads of a protected file the hook
+  didn't see (a script's) don't mark the session; the watcher sees those but
+  doesn't tell the hook or the proxy. An approved send is asked about again
+  next time; nothing records the answer.
+- Still not seen by the hook: a two-step attack whose first step names
+  nothing protected (writing `run.sh` without a network call, then running
+  it), build tools (`make`, `npm run`), what a `Task` subagent is asked to
+  do, data in an MCP tool's text arguments, and `curl -o f; chmod +x f` when
+  `f` is run in a later call.
 - Download-then-run is a heuristic over what a command line or the process
   tree shows, not a guarantee. Not caught: fetch and use in one interpreter
   call other than `exec`/`eval` of what it got (writing it to a file and
