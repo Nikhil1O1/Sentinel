@@ -153,6 +153,185 @@ fn serve_restores_sessions_from_the_journal_and_closes_the_open_ones() {
 }
 
 #[test]
+fn serve_reports_the_first_touch_and_both_processes_for_a_rename_destination() {
+    let home = tempfile::tempdir().unwrap();
+    let id = "0199c0a0-0000-7000-8000-000000000001";
+    let destination = "/project/final.txt";
+    let events = [
+        started(id, "Codex", 100, 1_000),
+        json!({"type":"access", "session_id":id, "ts":3_000, "pid":101, "process":"viewer",
+               "kind":"read", "path":destination, "is_dir":false}),
+        json!({"type":"access", "session_id":id, "ts":2_000, "pid":102, "process":"editor",
+               "kind":"rename", "path":"/project/draft.txt", "to_path":destination, "is_dir":false}),
+    ];
+    let journal: String = events.iter().map(|e| format!("{e}\n")).collect();
+    std::fs::write(home.path().join("journal.jsonl"), journal).unwrap();
+    let server = serve(home.path(), home.path());
+    let detail = server.json(&format!("/api/sessions/{id}"));
+    let entry = detail["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == destination)
+        .unwrap();
+    assert_eq!(entry["counts"], json!({"create": 1, "read": 1}));
+    assert_eq!(
+        (&entry["first_ts"], &entry["last_ts"], &entry["processes"]),
+        (&json!(2_000), &json!(3_000), &json!(["editor", "viewer"])),
+    );
+}
+
+#[test]
+fn serve_keeps_the_newest_known_file_size_when_events_arrive_late() {
+    let home = tempfile::tempdir().unwrap();
+    let id = "0199c0a0-0000-7000-8000-000000000001";
+    let path = "/project/report.txt";
+    let mut journal = format!("{}\n", started(id, "Codex", 100, 0));
+    for (ts, size) in [
+        (2000, Some(20)),
+        (4000, None),
+        (3000, Some(30)),
+        (1000, Some(10)),
+    ] {
+        let event = json!({"type":"access","session_id":id,"ts":ts,"pid":100,"process":"reader",
+                           "kind":"read","path":path,"is_dir":false,"size":size});
+        journal.push_str(&format!("{event}\n"));
+    }
+    let rename = json!({"type":"access","session_id":id,"ts":1500,"pid":100,"process":"editor",
+                        "kind":"rename","path":path,"to_path":"/project/snapshot.txt","is_dir":false,"size":15});
+    journal.push_str(&format!("{rename}\n"));
+    std::fs::write(home.path().join("journal.jsonl"), journal).unwrap();
+    let server = serve(home.path(), home.path());
+    let view = server.json("/api/seen?path=/project/report.txt");
+    assert_eq!(view["node"]["last_ts"], 4000);
+    assert_eq!(view["node"]["file"]["size"], 30);
+    assert_eq!(view["node"]["bytes"], 30);
+    let destination = server.json("/api/seen?path=/project/snapshot.txt");
+    assert_eq!(destination["node"]["file"]["size"], 15);
+}
+
+#[test]
+fn seen_search_returns_the_same_filtered_totals_as_the_folder_view() {
+    let home = tempfile::tempdir().unwrap();
+    let first = "0199c0a0-0000-7000-8000-000000000001";
+    let second = "0199c0a0-0000-7000-8000-000000000002";
+    let mut events = vec![
+        started(first, "Codex", 100, 0),
+        started(second, "Claude Code", 200, 0),
+    ];
+    for (id, ts, name, kind, size) in [
+        (first, 10, "report.md", "write", Some(20)),
+        (second, 20, "report.md", "read", Some(20)),
+        (first, 30, "notes.txt", "read", None),
+    ] {
+        events.push(
+            json!({"type":"access","session_id":id,"ts":ts,"pid":100,"process":"editor",
+            "kind":kind,"path":format!("/project/reports/{name}"),"is_dir":false,"size":size}),
+        );
+    }
+    let journal: String = events.iter().map(|event| format!("{event}\n")).collect();
+    std::fs::write(home.path().join("journal.jsonl"), journal).unwrap();
+    let server = serve(home.path(), home.path());
+    for (query, path) in [
+        ("reports", "/project/reports"),
+        ("report.md", "/project/reports/report.md"),
+    ] {
+        let view = server.json(&format!("/api/seen?agent=Codex&path={path}"));
+        let hits = server.json(&format!("/api/seen/search?agent=Codex&q={query}"));
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(&hits[0]["path"], path);
+        for key in [
+            "files",
+            "bytes",
+            "changed",
+            "unknown_size",
+            "first_ts",
+            "last_ts",
+            "agents",
+            "categories",
+        ] {
+            assert_eq!(hits[0][key], view["node"][key], "{path} {key}");
+        }
+    }
+}
+
+#[test]
+fn session_recent_keeps_the_latest_accesses_by_event_time() {
+    use std::fmt::Write;
+    let home = tempfile::tempdir().unwrap();
+    let id = "0199c0a0-0000-7000-8000-000000000001";
+    let mut journal = format!("{}\n", started(id, "Codex", 100, 0));
+    for ts in [3_000].into_iter().chain(1..=2_000).chain([0]) {
+        let event = json!({"type":"access","session_id":id,"ts":ts,"pid":100,
+            "process":"editor","kind":"read","path":"/project/report.txt","is_dir":false});
+        writeln!(journal, "{event}").unwrap();
+    }
+    std::fs::write(home.path().join("journal.jsonl"), journal).unwrap();
+    let server = serve(home.path(), home.path());
+    let detail = server.json(&format!("/api/sessions/{id}"));
+    let times: Vec<_> = detail["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["ts"].as_i64().unwrap())
+        .collect();
+    assert_eq!(times.len(), 500);
+    assert_eq!(times[0], 3_000);
+    assert!(times
+        .into_iter()
+        .eq([3_000].into_iter().chain((1_502..=2_000).rev())));
+}
+
+#[test]
+fn serve_keeps_recent_alerts_from_sessions_that_exceed_the_history_cap() {
+    let (times, total) = alert_history((1..=5_002).chain([0]));
+    assert_eq!(total, 5_003);
+    assert_eq!(times.len(), 500);
+    assert_eq!(times, (4_503..=5_002).rev().collect::<Vec<_>>());
+}
+
+#[test]
+fn serve_orders_alerts_by_event_time_before_limiting_the_feed() {
+    let (times, total) = alert_history([1_000].into_iter().chain(1..=500));
+    assert_eq!(total, 501);
+    assert_eq!(
+        times,
+        [1_000]
+            .into_iter()
+            .chain((2..=500).rev())
+            .collect::<Vec<_>>()
+    );
+}
+
+fn alert_history(times: impl Iterator<Item = i64>) -> (Vec<i64>, u64) {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let id = "0199c0a0-0000-7000-8000-000000000001";
+    let file = std::fs::File::create(home.path().join("journal.jsonl")).unwrap();
+    let mut journal = std::io::BufWriter::new(file);
+    writeln!(journal, "{}", started(id, "Codex", 100, 0)).unwrap();
+    for ts in times {
+        let access = json!({"type":"access","session_id":id,"ts":ts,"pid":100,"process":"viewer",
+            "kind":"read","path":"/project/report.txt","is_dir":false,
+            "protected":{"rule":"Reports","action":"alert"}});
+        writeln!(journal, "{access}").unwrap();
+    }
+    journal.flush().unwrap();
+    let server = serve(home.path(), home.path());
+    let feed = server.json("/api/alerts");
+    let times = feed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["ts"].as_i64().unwrap())
+        .collect();
+    (
+        times,
+        server.json("/api/sessions")[0]["alerts"].as_u64().unwrap(),
+    )
+}
+
+#[test]
 fn serve_with_no_journal_has_nothing_to_show() {
     let home = tempfile::tempdir().unwrap();
     let server = serve(home.path(), &home.path().join("empty"));

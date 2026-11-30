@@ -4,7 +4,12 @@
       "Claude Code"
     ],
     "bytes": 4096,
-    "categories": {},
+    "categories": {
+      "image": {
+        "bytes": 4096,
+        "files": 1
+      }
+    },
     "changed": 0,
     "children": [],
     "covered": null,

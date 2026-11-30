@@ -24,7 +24,7 @@ use crate::detect;
 const RECENT_CAP: usize = 2_000;
 /// Distinct paths kept per session; later new paths are counted, not stored.
 const PATHS_CAP: usize = 50_000;
-/// Protected hits kept per session; later ones are counted, not stored.
+/// Most recent protected hits kept per session, ordered by event time.
 const ALERTS_CAP: usize = 5_000;
 /// Ended sessions kept in memory; older ones are dropped (the journal keeps
 /// them until it rotates).
@@ -68,6 +68,8 @@ pub struct PathStats {
 #[derive(Debug, Clone)]
 pub struct Session {
     pub info: SessionInfo,
+    /// Latest event time, including processes that never touched a file.
+    last_activity: i64,
     pub processes: Vec<ProcessInfo>,
     /// Exited processes no longer stored because of [`EXITED_PROCESSES_CAP`].
     pub dropped_processes: u64,
@@ -80,7 +82,7 @@ pub struct Session {
     /// list doesn't walk every path.
     totals: BTreeMap<AccessKind, u64>,
     pub recent: VecDeque<Access>,
-    pub alerts: Vec<Access>,
+    pub alerts: VecDeque<Access>,
     /// Protected hits not stored because of [`ALERTS_CAP`].
     pub dropped_alerts: u64,
     /// The access that froze the session, while it is frozen.
@@ -94,6 +96,7 @@ pub struct Session {
 impl Session {
     fn new(info: SessionInfo) -> Self {
         Self {
+            last_activity: info.started_at,
             info,
             processes: Vec::new(),
             dropped_processes: 0,
@@ -102,7 +105,7 @@ impl Session {
             dropped_paths: 0,
             totals: BTreeMap::new(),
             recent: VecDeque::new(),
-            alerts: Vec::new(),
+            alerts: VecDeque::new(),
             dropped_alerts: 0,
             paused: None,
             downloaded: HashMap::new(),
@@ -114,7 +117,7 @@ impl Session {
     /// once there are too many.
     fn note_download(&mut self, path: &str, ts: i64) {
         let key = normalized(path);
-        if self.downloaded.len() >= DOWNLOADS_CAP && !self.downloaded.contains_key(&key) {
+        if self.downloaded.len() >= DOWNLOADS_CAP && !self.downloaded.contains_key(key) {
             let oldest = self
                 .downloaded
                 .iter()
@@ -124,7 +127,8 @@ impl Session {
                 self.downloaded.remove(&oldest);
             }
         }
-        self.downloaded.insert(key, (path.to_string(), ts));
+        self.downloaded
+            .insert(key.to_string(), (path.to_string(), ts));
     }
 
     /// How much this session holds in memory, in entries.
@@ -562,8 +566,13 @@ impl Engine {
             LiveEvent::SessionEnded { session_id, ts } => {
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     s.info.ended_at.get_or_insert(*ts);
-                    for pid in s.live.drain().map(|(pid, _)| pid) {
-                        self.pids.remove(&pid);
+                    s.last_activity = s.last_activity.max(*ts);
+                    for (pid, index) in s.live.drain() {
+                        // A recovered session may have no individual exit events.
+                        s.processes[index].exited_at = Some(*ts);
+                        if self.pids.get(&pid) == Some(session_id) {
+                            self.pids.remove(&pid);
+                        }
                     }
                 }
             }
@@ -582,6 +591,7 @@ impl Engine {
                     s.processes.push(p.clone());
                 }
                 s.info.ended_at = None;
+                s.last_activity = s.last_activity.max(p.started_at);
                 self.pids.insert(p.pid, p.session_id);
             }
             LiveEvent::ProcessExited {
@@ -590,6 +600,7 @@ impl Engine {
                 ts,
             } => {
                 if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.last_activity = s.last_activity.max(*ts);
                     if let Some(i) = s.live.remove(pid) {
                         s.processes[i].exited_at = Some(*ts);
                     }
@@ -600,18 +611,23 @@ impl Engine {
             }
             LiveEvent::Access(a) => {
                 if let Some(s) = self.sessions.get_mut(&a.session_id) {
+                    s.last_activity = s.last_activity.max(a.ts);
                     record(s, a, &self.config);
                 }
             }
             LiveEvent::SessionPaused {
-                session_id, access, ..
+                session_id,
+                access,
+                ts,
             } => {
                 if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.last_activity = s.last_activity.max(*ts);
                     s.paused = Some((**access).clone());
                 }
             }
-            LiveEvent::SessionResumed { session_id, .. } => {
+            LiveEvent::SessionResumed { session_id, ts, .. } => {
                 if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.last_activity = s.last_activity.max(*ts);
                     s.paused = None;
                 }
             }
@@ -629,15 +645,14 @@ impl Engine {
             if s.paused.is_some() {
                 out.push(LiveEvent::SessionResumed {
                     session_id: s.info.id,
-                    ts: s.recent.back().map(|a| a.ts).unwrap_or(s.info.started_at),
+                    ts: s.last_activity,
                     how: "Sentinel restarted".into(),
                 });
             }
             if s.info.ended_at.is_none() {
-                let last = s.recent.back().map(|a| a.ts).unwrap_or(s.info.started_at);
                 out.push(LiveEvent::SessionEnded {
                     session_id: s.info.id,
-                    ts: last,
+                    ts: s.last_activity,
                 });
             }
         }
@@ -749,7 +764,7 @@ impl Engine {
         if downloaded.is_empty() {
             return None;
         }
-        if let Some((file, _)) = downloaded.get(&normalized(executable)) {
+        if let Some((file, _)) = downloaded.get(normalized(executable)) {
             return Some(file.clone());
         }
         // The interpreter is the program, or `argv[0]` when it was started
@@ -767,7 +782,7 @@ impl Engine {
             _ => script.to_string(),
         };
         downloaded
-            .get(&normalized(&full))
+            .get(normalized(&full))
             .map(|(file, _)| file.clone())
     }
 
@@ -891,37 +906,40 @@ fn record(s: &mut Session, a: &Access, config: &Config) {
         ),
         None => (a.protected.as_ref().map(|h| h.rule.clone()), None),
     };
-    if let Some(stats) = count(s, &a.path, a.kind, a.ts, from_rule.is_some()) {
-        stats.first_ts = stats.first_ts.min(a.ts);
-        stats.last_ts = stats.last_ts.max(a.ts);
-        stats.is_dir |= a.is_dir;
+    if let Some(stats) = count(s, &a.path, a.kind, a, from_rule.is_some()) {
         stats.refused |= a.refused;
         if stats.protected.is_none() {
             stats.protected = from_rule;
         }
-        if stats.processes.len() < PATH_PROCESSES_CAP {
-            stats.processes.insert(a.process.clone());
-        }
     }
     if let Some(to) = &a.to_path {
-        if let Some(stats) = count(s, to, AccessKind::Create, a.ts, to_rule.is_some()) {
-            stats.last_ts = stats.last_ts.max(a.ts);
-            stats.is_dir |= a.is_dir;
+        if let Some(stats) = count(s, to, AccessKind::Create, a, to_rule.is_some()) {
             if stats.protected.is_none() {
                 stats.protected = to_rule;
             }
         }
     }
-    if s.recent.len() == RECENT_CAP {
-        s.recent.pop_front();
-    }
-    s.recent.push_back(a.clone());
+    keep_recent(&mut s.recent, a, RECENT_CAP);
     if a.protected.is_some() {
-        if s.alerts.len() < ALERTS_CAP {
-            s.alerts.push(a.clone());
-        } else {
+        if s.alerts.len() == ALERTS_CAP {
             s.dropped_alerts += 1;
         }
+        keep_recent(&mut s.alerts, a, ALERTS_CAP);
+    }
+}
+
+fn keep_recent(history: &mut VecDeque<Access>, a: &Access, cap: usize) {
+    if history.len() == cap {
+        if a.ts < history[0].ts {
+            return;
+        }
+        history.pop_front();
+    }
+    if history.back().is_none_or(|latest| latest.ts <= a.ts) {
+        history.push_back(a.clone());
+    } else {
+        let index = history.partition_point(|item| item.ts <= a.ts);
+        history.insert(index, a.clone());
     }
 }
 
@@ -932,7 +950,7 @@ fn count<'a>(
     s: &'a mut Session,
     path: &str,
     kind: AccessKind,
-    ts: i64,
+    access: &Access,
     protected: bool,
 ) -> Option<&'a mut PathStats> {
     if !s.paths.contains_key(path) && s.paths.len() >= PATHS_CAP && !protected {
@@ -944,11 +962,17 @@ fn count<'a>(
         .paths
         .entry(path.to_string())
         .or_insert_with(|| PathStats {
-            first_ts: ts,
-            last_ts: ts,
+            first_ts: access.ts,
+            last_ts: access.ts,
             ..Default::default()
         });
     *stats.counts.entry(kind).or_default() += 1;
+    stats.first_ts = stats.first_ts.min(access.ts);
+    stats.last_ts = stats.last_ts.max(access.ts);
+    stats.is_dir |= access.is_dir;
+    if stats.processes.len() < PATH_PROCESSES_CAP {
+        stats.processes.insert(access.process.clone());
+    }
     Some(stats)
 }
 
@@ -1032,13 +1056,15 @@ fn join(dir: &str, path: &str) -> String {
 
 /// A path as the same file is spelled everywhere: macOS reports `/tmp` as
 /// `/private/tmp`.
-pub(crate) fn normalized(path: &str) -> String {
-    match path.strip_prefix("/private") {
-        Some(rest) if ["/tmp", "/var", "/etc"].iter().any(|d| rest.starts_with(d)) => {
-            rest.to_string()
-        }
-        _ => path.to_string(),
-    }
+pub(crate) fn normalized(path: &str) -> &str {
+    path.strip_prefix("/private")
+        .filter(|rest| {
+            matches!(
+                rest.strip_prefix('/').and_then(|s| s.split('/').next()),
+                Some("tmp" | "var" | "etc")
+            )
+        })
+        .unwrap_or(path)
 }
 
 #[cfg(test)]
@@ -1587,6 +1613,65 @@ mod tests {
             .any(|ev| matches!(ev, LiveEvent::SessionEnded { ts: 3_000, .. })));
         assert_eq!(e.session(&id).unwrap().info.ended_at, Some(3_000));
         assert_eq!(e.session_of(101), None);
+    }
+
+    #[test]
+    fn restored_processes_close_at_the_last_observed_activity() {
+        let mut e = engine();
+        let id = start_claude(&mut e);
+        e.handle(&SensorEvent::Fork {
+            ts: 2_000,
+            parent: 100,
+            child: 101,
+        });
+        e.handle(&SensorEvent::Exit {
+            ts: 3_000,
+            pid: 101,
+        });
+        e.handle(&SensorEvent::Fork {
+            ts: 4_000,
+            parent: 100,
+            child: 102,
+        });
+        e.handle(&file(2_500, 100, AccessKind::Read, "/project/notes.txt"));
+        e.close_restored();
+        let session = e.session(&id).unwrap();
+        assert_eq!(session.info.ended_at, Some(4_000));
+        let exits: Vec<_> = session
+            .processes
+            .iter()
+            .map(|p| (p.pid, p.exited_at))
+            .collect();
+        assert_eq!(
+            exits,
+            [(100, Some(4_000)), (101, Some(3_000)), (102, Some(4_000))]
+        );
+        assert!(e.close_restored().is_empty());
+    }
+
+    #[test]
+    fn a_late_session_end_leaves_a_reused_pid_with_its_current_owner() {
+        let mut e = engine();
+        let old = start_claude(&mut e);
+        for event in e.start_session(
+            "Codex".into(),
+            100,
+            50,
+            "/bin/codex",
+            &[],
+            None,
+            2_000,
+            false,
+        ) {
+            e.apply(&event);
+        }
+        let current = e.session_of(100).unwrap();
+        assert_ne!(current, old);
+        e.apply(&LiveEvent::SessionEnded {
+            session_id: old,
+            ts: 1_500,
+        });
+        assert_eq!(e.session_of(100), Some(current));
     }
 
     #[test]

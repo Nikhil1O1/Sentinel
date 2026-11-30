@@ -76,6 +76,8 @@ struct Entry {
     kinds: u8,
     first_ts: i64,
     last_ts: i64,
+    last_read: i64,
+    last_change: i64,
     count: u32,
 }
 
@@ -84,6 +86,12 @@ impl Entry {
         self.kinds |= kinds;
         self.first_ts = self.first_ts.min(ts);
         self.last_ts = self.last_ts.max(ts);
+        if kinds & READ_BITS != 0 {
+            self.last_read = self.last_read.max(ts);
+        }
+        if kinds & CHANGE_BITS != 0 {
+            self.last_change = self.last_change.max(ts);
+        }
         self.count = self.count.saturating_add(1);
     }
 }
@@ -93,6 +101,7 @@ struct Seen {
     entries: Vec<Entry>,
     /// The latest size reported for it.
     size: Option<u64>,
+    size_ts: i64,
     /// 1 + the index of the rule that matched when it was touched; 0 if none.
     hit: u16,
     refused: bool,
@@ -236,18 +245,24 @@ impl Shape {
 struct Resolved {
     agent: Option<u16>,
     since: Option<i64>,
-    only: u8,
+    only: Only,
     outside: bool,
     categories: u16,
     by_bytes: bool,
 }
 
 impl Resolved {
-    fn entry(&self, e: &Entry) -> bool {
-        self.agent.is_none_or(|a| e.agent == a)
-            && self.since.is_none_or(|t| e.last_ts >= t)
-            && (!self.outside || e.outside)
-            && (self.only == 0 || e.kinds & self.only != 0)
+    fn last_match(&self, e: &Entry) -> Option<i64> {
+        if self.agent.is_some_and(|a| e.agent != a) || (self.outside && !e.outside) {
+            return None;
+        }
+        let last = match self.only {
+            Only::All => e.last_ts,
+            Only::Read if e.kinds & READ_BITS != 0 => e.last_read,
+            Only::Changed if e.kinds & CHANGE_BITS != 0 => e.last_change,
+            _ => return None,
+        };
+        self.since.is_none_or(|t| last >= t).then_some(last)
     }
 }
 
@@ -541,7 +556,7 @@ impl Ledger {
                 // the source had.
                 let from_hit = self.config.protected(&a.path, a.kind).map(|h| h.rule);
                 self.touch(a, &a.path, AccessKind::Rename, from_hit, a.size);
-                let size = self.size_of(&a.path);
+                let size = a.size.or_else(|| self.size_at_or_before(&a.path, a.ts));
                 let to_hit = self
                     .config
                     .protected(to, AccessKind::Create)
@@ -555,9 +570,10 @@ impl Ledger {
         }
     }
 
-    fn size_of(&self, path: &str) -> Option<u64> {
-        let id = self.find(&components(&normalized(path)))?;
-        self.nodes[id as usize].seen.as_ref()?.size
+    fn size_at_or_before(&self, path: &str, ts: i64) -> Option<u64> {
+        let id = self.find(&components(normalized(path)))?;
+        let seen = self.nodes[id as usize].seen.as_ref()?;
+        seen.size.filter(|_| seen.size_ts <= ts)
     }
 
     fn touch(
@@ -572,7 +588,7 @@ impl Ledger {
             return;
         }
         let path = normalized(path);
-        let comps = components(&path);
+        let comps = components(path);
         if comps.is_empty() {
             return;
         }
@@ -583,7 +599,7 @@ impl Ledger {
         let (agent, outside) = match self.sessions.get(&a.session_id) {
             Some(meta) => {
                 let outside = meta.cwd.as_deref().is_some_and(|cwd| {
-                    let p = fold(&path);
+                    let p = fold(path);
                     !(p == cwd || p.strip_prefix(cwd).is_some_and(|r| r.starts_with('/')))
                 });
                 (meta.agent, outside)
@@ -595,7 +611,7 @@ impl Ledger {
         let category = if a.is_dir {
             Category::Other
         } else {
-            classify(&path, self.config.home())
+            classify(path, self.config.home())
         };
 
         let id = self.find_or_create(&comps) as usize;
@@ -607,6 +623,7 @@ impl Ledger {
                 // Most paths are touched by one tool, from one place.
                 entries: Vec::with_capacity(1),
                 size: None,
+                size_ts: i64::MIN,
                 hit: 0,
                 refused: false,
                 gone: false,
@@ -621,25 +638,28 @@ impl Ledger {
             .entries
             .iter()
             .position(|e| e.agent == agent && e.outside == outside);
-        match at {
-            Some(i) => seen.entries[i].record(bits, a.ts),
-            None if seen.entries.len() < MAX_ENTRIES => seen.entries.push(Entry {
-                agent,
-                outside,
-                kinds: bits,
-                first_ts: a.ts,
-                last_ts: a.ts,
-                count: 1,
-            }),
+        let index = match at {
+            Some(i) => i,
             // Too many agents on one path: the rest share the last entry.
+            None if seen.entries.len() == MAX_ENTRIES => MAX_ENTRIES - 1,
             None => {
-                if let Some(e) = seen.entries.last_mut() {
-                    e.record(bits, a.ts);
-                }
+                seen.entries.push(Entry {
+                    agent,
+                    outside,
+                    kinds: 0,
+                    first_ts: a.ts,
+                    last_ts: a.ts,
+                    last_read: i64::MIN,
+                    last_change: i64::MIN,
+                    count: 0,
+                });
+                seen.entries.len() - 1
             }
-        }
-        if size.is_some() {
+        };
+        seen.entries[index].record(bits, a.ts);
+        if size.is_some() && a.ts >= seen.size_ts {
             seen.size = size;
+            seen.size_ts = a.ts;
         }
         if seen.hit == 0 {
             seen.hit = hit;
@@ -798,11 +818,7 @@ impl Ledger {
                 .as_deref()
                 .map(|name| self.agent_ids.get(name).copied().unwrap_or(u16::MAX - 1)),
             since: filter.since,
-            only: match filter.only {
-                Only::All => 0,
-                Only::Read => READ_BITS,
-                Only::Changed => CHANGE_BITS,
-            },
+            only: filter.only,
             outside: filter.outside,
             categories: filter
                 .categories
@@ -819,25 +835,24 @@ impl Ledger {
             return None;
         }
         let mut entries = 0u32;
-        let (mut kinds, mut first_ts, mut last_ts) = (0u8, i64::MAX, i64::MIN);
+        let (mut changed, mut first_ts, mut last_ts) = (false, i64::MAX, i64::MIN);
         for (i, e) in seen.entries.iter().enumerate() {
-            if f.entry(e) {
+            if let Some(last) = f.last_match(e) {
                 entries |= 1 << i;
-                kinds |= e.kinds;
+                changed |= e.kinds & CHANGE_BITS != 0 && f.since.is_none_or(|t| e.last_change >= t);
                 first_ts = first_ts.min(e.first_ts);
-                last_ts = last_ts.max(e.last_ts);
+                last_ts = last_ts.max(last);
             }
         }
         if entries == 0 {
             return None;
         }
-        let changed = u64::from(kinds & CHANGE_BITS != 0);
         let mut leaf = Leaf {
             files: 0,
             bytes: 0,
             unknown: 0,
             listed: 0,
-            changed,
+            changed: u64::from(changed),
             hit: u64::from(seen.hit != 0),
             first_ts,
             last_ts,
@@ -881,6 +896,30 @@ impl Ledger {
         total
     }
 
+    fn tally_leaf(&self, node: &Node, f: &Resolved, agg: &mut Agg) {
+        if let (Some(l), Some(seen)) = (self.leaf(node, f), node.seen.as_deref()) {
+            agg.files += l.files;
+            agg.bytes += l.bytes;
+            agg.unknown += l.unknown;
+            agg.listed += l.listed;
+            agg.changed += l.changed;
+            agg.hit += l.hit;
+            agg.first_ts = agg.first_ts.min(l.first_ts);
+            agg.last_ts = agg.last_ts.max(l.last_ts);
+            if let Some(c) = l.category {
+                agg.cat_files[c.index()] += 1;
+                agg.cat_bytes[c.index()] += l.bytes;
+            }
+            for (i, e) in seen.entries.iter().enumerate() {
+                if l.entries & (1 << i) != 0 {
+                    if let Err(at) = agg.agents.binary_search(&e.agent) {
+                        agg.agents.insert(at, e.agent);
+                    }
+                }
+            }
+        }
+    }
+
     /// Full totals for the nodes in `want`, in one walk under `id`.
     fn collect(
         &self,
@@ -889,43 +928,23 @@ impl Ledger {
         weights: &[Weight],
         want: &HashSet<u32>,
         out: &mut HashMap<u32, Agg>,
-    ) -> Agg {
-        let mut agg = Agg::empty();
+        agg: &mut Agg,
+    ) {
         if !weights[id as usize].shown() {
-            return agg;
+            return;
         }
         let node = &self.nodes[id as usize];
-        if let (Some(l), Some(seen)) = (self.leaf(node, f), node.seen.as_deref()) {
-            let mut own = Agg::empty();
-            own.files = l.files;
-            own.bytes = l.bytes;
-            own.unknown = l.unknown;
-            own.listed = l.listed;
-            own.changed = l.changed;
-            own.hit = l.hit;
-            own.first_ts = l.first_ts;
-            own.last_ts = l.last_ts;
-            if let Some(c) = l.category {
-                own.cat_files[c.index()] = 1;
-                own.cat_bytes[c.index()] = l.bytes;
-            }
-            for (i, e) in seen.entries.iter().enumerate() {
-                if l.entries & (1 << i) != 0 {
-                    if let Err(at) = own.agents.binary_search(&e.agent) {
-                        own.agents.insert(at, e.agent);
-                    }
-                }
-            }
-            agg.add(&own);
-        }
+        self.tally_leaf(node, f, agg);
         for &c in &node.children {
-            let child = self.collect(c, f, weights, want, out);
-            agg.add(&child);
+            if want.contains(&c) {
+                let mut child = Agg::empty();
+                self.collect(c, f, weights, want, out, &mut child);
+                agg.add(&child);
+                out.insert(c, child);
+            } else {
+                self.collect(c, f, weights, want, out, agg);
+            }
         }
-        if want.contains(&id) {
-            out.insert(id, agg.clone());
-        }
-        agg
     }
 
     fn path_of(&self, id: u32) -> String {
@@ -958,7 +977,7 @@ impl Ledger {
     /// The tree under `path` (the root if it is `/`), with `filter` applied.
     /// None if there is no such path.
     pub fn view(&self, path: &str, filter: &Filter, shape: Shape) -> Option<SeenView> {
-        let top = self.find(&components(&normalized(path)))?;
+        let top = self.find(&components(normalized(path)))?;
         let f = self.resolve(filter);
         let mut weights = vec![Weight::default(); self.nodes.len()];
         self.weigh(top, &f, &mut weights);
@@ -986,7 +1005,7 @@ impl Ledger {
                 .copied()
                 .filter(|&c| weights[c as usize].shown())
                 .collect();
-            kids.sort_by(|&a, &b| {
+            let rank = |&a: &u32, &b: &u32| {
                 let (wa, wb) = (weights[a as usize], weights[b as usize]);
                 wb.size(by_bytes)
                     .cmp(&wa.size(by_bytes))
@@ -994,10 +1013,12 @@ impl Ledger {
                     .then_with(|| {
                         cmp_names(&self.nodes[a as usize].name, &self.nodes[b as usize].name)
                     })
-            });
+            };
             let room = shape.budget() - selected.len();
             let take = kids.len().min(shape.per_folder()).min(room);
             if take < kids.len() {
+                // Only the returned children need to be ordered.
+                kids.select_nth_unstable_by(take, rank);
                 let mut more = More {
                     count: 0,
                     files: 0,
@@ -1012,6 +1033,7 @@ impl Ledger {
                 mores.insert(id, more);
             }
             kids.truncate(take);
+            kids.sort_unstable_by(rank);
             for &c in &kids {
                 selected.insert(c);
                 if !self.nodes[c as usize].children.is_empty() {
@@ -1022,7 +1044,9 @@ impl Ledger {
         }
 
         let mut aggs = HashMap::new();
-        self.collect(top, &f, &weights, &selected, &mut aggs);
+        let mut total = Agg::empty();
+        self.collect(top, &f, &weights, &selected, &mut aggs, &mut total);
+        aggs.insert(top, total);
         let top_path = self.path_of(top);
         let node = self.output(top, top_path.clone(), &aggs, &chosen, &mut mores);
         let mut agents: Vec<String> = self.agents.iter().skip(1).cloned().collect();
@@ -1047,9 +1071,6 @@ impl Ledger {
         chosen: &HashMap<u32, Vec<u32>>,
         mores: &mut HashMap<u32, More>,
     ) -> SeenNode {
-        let node = &self.nodes[id as usize];
-        let empty = Agg::empty();
-        let agg = aggs.get(&id).unwrap_or(&empty);
         let children = chosen
             .get(&id)
             .map(|kids| {
@@ -1061,6 +1082,15 @@ impl Ledger {
                     .collect()
             })
             .unwrap_or_default();
+        let empty = Agg::empty();
+        let mut node = self.summary_node(id, path, aggs.get(&id).unwrap_or(&empty));
+        node.children = children;
+        node.more = mores.remove(&id);
+        node
+    }
+
+    fn summary_node(&self, id: u32, path: String, agg: &Agg) -> SeenNode {
+        let node = &self.nodes[id as usize];
         let categories = Category::ALL
             .into_iter()
             .filter(|c| agg.cat_files[c.index()] > 0)
@@ -1107,8 +1137,8 @@ impl Ledger {
             categories,
             covered: self.config.covered(&path),
             file: node.seen.as_deref().map(|s| self.file(s)),
-            children,
-            more: mores.remove(&id),
+            children: Vec::new(),
+            more: None,
             path,
         }
     }
@@ -1139,103 +1169,67 @@ impl Ledger {
 
     /// Whether `path` is a folder as far as the ledger knows.
     pub fn is_dir(&self, path: &str) -> Option<bool> {
-        let id = self.find(&components(&normalized(path)))? as usize;
+        let id = self.find(&components(normalized(path)))? as usize;
         let node = &self.nodes[id];
         Some(id == 0 || !node.children.is_empty() || node.seen.as_ref().is_some_and(|s| s.is_dir))
     }
 
-    /// Files, bytes and folders under `id` that pass `f`, and when the latest
-    /// of them was touched; nothing is counted for a subtree with none.
-    fn subtree(&self, id: u32, f: &Resolved) -> (Weight, i64) {
-        let node = &self.nodes[id as usize];
-        let mut total = Weight::default();
-        let mut last = i64::MIN;
-        if let Some(l) = self.leaf(node, f) {
-            total.add(Weight {
-                files: l.files,
-                bytes: l.bytes,
-                listed: l.listed,
-            });
-            last = l.last_ts;
-        }
-        for &c in &node.children {
-            let (w, l) = self.subtree(c, f);
-            total.add(w);
-            last = last.max(l);
-        }
-        (total, last)
-    }
-
     /// Paths whose name contains `query` (ignoring case) that pass `filter`,
-    /// the most recently touched first. A folder matches when anything under
-    /// it passes, and carries the totals for what is under it.
+    /// the most recently touched first. Each result has the same totals as its view.
     pub fn search(&self, query: &str, filter: &Filter, limit: usize) -> Vec<SeenNode> {
-        let q = query.to_lowercase();
-        if q.is_empty() {
+        if query.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let f = self.resolve(filter);
-        let mut found: Vec<(i64, u32, Weight, Option<Leaf>)> = Vec::new();
-        for (id, node) in self.nodes.iter().enumerate().skip(1) {
-            if !node.name.to_lowercase().contains(&q) {
-                continue;
-            }
-            if node.children.is_empty() {
-                if let Some(l) = self.leaf(node, &f) {
-                    let w = Weight {
-                        files: l.files,
-                        bytes: l.bytes,
-                        listed: l.listed,
-                    };
-                    found.push((l.last_ts, id as u32, w, Some(l)));
-                }
-            } else {
-                let (w, last) = self.subtree(id as u32, &f);
-                if w.shown() {
-                    found.push((last, id as u32, w, None));
-                }
-            }
-        }
-        found.sort_by_key(|&(ts, id, ..)| (Reverse(ts), id));
-        found.truncate(limit);
-        found
-            .into_iter()
-            .map(|(last_ts, id, w, l)| {
-                let node = &self.nodes[id as usize];
-                let path = self.path_of(id);
-                let agents = node
-                    .seen
-                    .as_ref()
-                    .map(|s| {
-                        let mut a: Vec<&str> =
-                            s.entries.iter().map(|e| self.agent_name(e.agent)).collect();
-                        a.sort_unstable();
-                        a.dedup();
-                        a.into_iter().map(String::from).collect()
-                    })
-                    .unwrap_or_default();
-                SeenNode {
-                    name: node.name.to_string(),
-                    is_dir: !node.children.is_empty()
-                        || node.seen.as_ref().is_some_and(|s| s.is_dir),
-                    files: w.files,
-                    bytes: w.bytes,
-                    unknown_size: l.as_ref().map_or(0, |l| l.unknown),
-                    listed: w.listed,
-                    changed: l.as_ref().map_or(0, |l| l.changed),
-                    hit: l.as_ref().map_or(0, |l| l.hit),
-                    first_ts: l.as_ref().map_or(0, |l| l.first_ts),
-                    last_ts,
-                    agents,
-                    categories: BTreeMap::new(),
-                    covered: self.config.covered(&path),
-                    file: node.seen.as_deref().map(|s| self.file(s)),
-                    children: Vec::new(),
-                    more: None,
-                    path,
-                }
-            })
+        let mut hits = BTreeMap::new();
+        self.search_below(
+            0,
+            &query.to_lowercase(),
+            &self.resolve(filter),
+            limit,
+            &mut hits,
+            None,
+        );
+        hits.into_iter()
+            .map(|((_, id), agg)| self.summary_node(id, self.path_of(id), &agg))
             .collect()
+    }
+
+    /// Accumulate totals only under matching names. A nested match contributes
+    /// to its parent even if it falls outside the result limit.
+    fn search_below(
+        &self,
+        id: u32,
+        query: &str,
+        filter: &Resolved,
+        limit: usize,
+        hits: &mut BTreeMap<(Reverse<i64>, u32), Agg>,
+        mut parent: Option<&mut Agg>,
+    ) {
+        let node = &self.nodes[id as usize];
+        let mut hit = (id != 0 && node.name.to_lowercase().contains(query)).then(Agg::empty);
+        let mut active = hit.as_mut().or(parent.as_deref_mut());
+        if let Some(agg) = active.as_deref_mut() {
+            self.tally_leaf(node, filter, agg);
+        }
+        for &child in &node.children {
+            self.search_below(child, query, filter, limit, hits, active.as_deref_mut());
+        }
+        if let Some(hit) = hit.filter(|agg| agg.files > 0 || agg.listed > 0) {
+            if let Some(parent) = parent {
+                parent.add(&hit);
+            }
+            let rank = (Reverse(hit.last_ts), id);
+            if hits.len() == limit {
+                if hits
+                    .last_key_value()
+                    .is_some_and(|(worst, _)| rank >= *worst)
+                {
+                    return;
+                }
+                hits.pop_last();
+            }
+            hits.insert(rank, hit);
+        }
     }
 }
 
@@ -1426,6 +1420,36 @@ mod tests {
             }),
             0
         );
+    }
+
+    #[test]
+    fn time_windows_follow_the_matching_operation() {
+        let mut l = ledger();
+        let session = start(&mut l, "Codex", None);
+        // Events may arrive out of timestamp order.
+        for (path, recent, earlier) in [
+            ("/files/a", AccessKind::Exec, AccessKind::Write),
+            ("/files/b", AccessKind::Create, AccessKind::Read),
+        ] {
+            touch(&mut l, session, 20, recent, path, None);
+            touch(&mut l, session, 10, earlier, path, None);
+        }
+        for (only, expected) in [(Only::Read, "a"), (Only::Changed, "b")] {
+            let filter = Filter {
+                since: Some(20),
+                only,
+                ..Default::default()
+            };
+            let files = view(&l, "/files", &filter).node.children;
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].name, expected);
+            assert_eq!(l.search("files", &filter, 1)[0].files, 1);
+        }
+        let recent = Filter {
+            since: Some(20),
+            ..Default::default()
+        };
+        assert_eq!(view(&l, "/files", &recent).node.changed, 1);
     }
 
     #[test]
@@ -1687,6 +1711,20 @@ mod tests {
             touch(&mut l, s, 3, AccessKind::Read, "/TMP/X.TXT", Some(1));
             assert_eq!(view(&l, "/tmp", &Filter::default()).node.files, 1);
         }
+    }
+
+    #[test]
+    fn private_aliases_match_whole_folder_names() {
+        let mut l = ledger();
+        let s = start(&mut l, "Codex", None);
+        for dir in ["tmp", "var", "etc"] {
+            assert_eq!(normalized(&format!("/private/{dir}")), format!("/{dir}"));
+            for prefix in ["/private/", "/"] {
+                let path = format!("{prefix}{dir}-archive/note.txt");
+                touch(&mut l, s, 1, AccessKind::Read, &path, None);
+            }
+        }
+        assert_eq!(view(&l, "/", &Filter::default()).node.files, 6);
     }
 
     #[test]

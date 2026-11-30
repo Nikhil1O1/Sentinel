@@ -8,7 +8,7 @@
 //! or from a process Sentinel can't identify, so an agent can't approve
 //! itself; so is allowing or refusing a connection `sentinel run` is holding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -299,7 +299,7 @@ struct SessionDetail {
     processes: Vec<ProcessInfo>,
     paths: Vec<PathEntry>,
     recent: Vec<Access>,
-    alerts: Vec<Access>,
+    alerts: VecDeque<Access>,
 }
 
 async fn session(State(state): State<AppState>, Path(id): Path<SessionId>) -> Response {
