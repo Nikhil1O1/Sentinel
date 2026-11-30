@@ -389,6 +389,16 @@ container mounts (`-v`, `--mount`) and `git show rev:path` paths to the path
 checks. "Known" hosts are `network::HostPolicy::is_known`: the built-ins
 plus `[network] allow`.
 
+`hook/scripts.rs` finds what a shell command runs from files: a script named
+by path or given to a shell or interpreter (`detect::entry`, shebang for
+`./x`), `make`'s recipes for the named or first target and their
+prerequisites (simple `$(VAR)` filled in) and every `$(shell …)` or `!=` make runs while reading the file, `package.json` scripts with their
+`pre`/`post` and install scripts, and base64 decoded in the command. Each is
+judged by `judge_at` as a command, up to `SCRIPT_DEPTH` (2) levels, files up
+to 256 KiB. A clone, pull or submodule update followed by something that runs
+project code is asked about (`cloned_then_run`), since the files don't exist
+yet. Writes into agent instruction files are scanned for planted text too.
+
 `hook/state.rs` keeps marks per agent session (`session_id`, Cursor's
 `conversation_id`) in `~/.sentinel/hook/<id>.json`: the first protected read
 and the first sign of planted instructions. Marks are only added. A marked
@@ -413,8 +423,10 @@ raised to pause unless `preset = "relaxed"`; AI tools' own login files are
 asked about the same way, with no watcher rule.
 
 ### Known gaps
-- Shell changes are the ones listed above. Not seen: what a script or program
-  writes (`python3 build.py`, `make`), `git checkout`/`restore`/`apply`,
+- Shell changes are the ones listed above. Not seen: what a program writes
+  (`python3 build.py`), what a script reads at run time from somewhere other
+  than its own text (a file it downloads, `$1`), Makefile features beyond
+  simple variables (includes, pattern rules, functions other than `shell`), `git checkout`/`restore`/`apply`,
   `tar -x`, `unzip`, and programs not named there. The watcher records those.
 - `sentinel run` is macOS only (it needs `sandbox-exec`, which Apple deprecates
   but ships). It records where connections go, not what they carry or how

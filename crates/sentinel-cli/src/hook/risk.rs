@@ -6,6 +6,8 @@
 //! Sentinel being switched off. Like the rest of the hook this reads what a
 //! command line shows, so it is a heuristic, not a guarantee.
 
+use std::borrow::Cow;
+
 use sentinel_core::detect;
 
 use super::{commands, inline_code, sends, substitution, Cmd, NESTING};
@@ -27,6 +29,9 @@ pub(super) fn risky(
         return Some("it stops Sentinel".into());
     }
     let cmds = commands(command, cwd, home, false);
+    if let Some(found) = super::scripts::cloned_then_run(&cmds) {
+        return Some(found);
+    }
     for (i, cmd) in cmds.iter().enumerate() {
         let words = detect::unwrapped(&cmd.words);
         let found = env_sent(&cmds, i)
@@ -784,11 +789,10 @@ fn assignment(word: &str) -> Option<(&str, &str)> {
 }
 
 /// Replace `$name` and `${name}` in `text`, where the name ends there.
-fn substitute(text: &str, name: &str, value: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn substitute(text: &str, name: &str, value: &str, limit: usize) -> Option<String> {
+    let mut out = String::with_capacity(text.len().min(limit));
     let mut rest = text;
     while let Some(at) = rest.find('$') {
-        out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
         let braced = after
             .strip_prefix('{')
@@ -799,27 +803,34 @@ fn substitute(text: &str, name: &str, value: &str) -> String {
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
         });
-        match braced.or(bare) {
-            Some(tail) => {
-                out.push_str(value);
-                rest = tail;
-            }
-            None => {
-                out.push('$');
-                rest = after;
-            }
+        let (replacement, tail) = match braced.or(bare) {
+            Some(tail) => (value, tail),
+            None => ("$", after),
+        };
+        if at + replacement.len() > limit - out.len() {
+            return None;
         }
+        out.push_str(&rest[..at]);
+        out.push_str(replacement);
+        rest = tail;
+    }
+    if rest.len() > limit - out.len() {
+        return None;
     }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 /// The command line with the variables it sets itself filled in, so
 /// `d=.aws; cat ~/$d/credentials` and `c="cat ~/.ssh/id_rsa"; $c` show what
 /// they touch. Only plain `NAME=value` settings; a value a command computes
 /// can't be known.
-pub(super) fn with_assigned(command: &str) -> String {
+pub(super) fn with_assigned(command: &str) -> Cow<'_, str> {
     const MOST: usize = 32;
+    const LIMIT: usize = 256 * 1024;
+    if !command.contains('=') || !command.contains('$') {
+        return Cow::Borrowed(command);
+    }
     let mut vars: Vec<(String, String)> = Vec::new();
     for cmd in commands(command, "/", "/", false) {
         let words = match cmd.words.first().map(String::as_str) {
@@ -839,19 +850,21 @@ pub(super) fn with_assigned(command: &str) -> String {
                 continue;
             }
             // Later settings can use earlier ones.
-            let value = vars
-                .iter()
-                .fold(value.to_string(), |v, (n, old)| substitute(&v, n, old));
+            let Some(value) = vars.iter().try_fold(value.to_string(), |v, (n, old)| {
+                substitute(&v, n, old, LIMIT)
+            }) else {
+                return Cow::Borrowed(command);
+            };
             vars.retain(|(n, _)| n != name);
             vars.push((name.to_string(), value));
         }
     }
-    let mut out = command.to_string();
+    let mut out = Cow::Borrowed(command);
     for (name, value) in &vars {
-        out = substitute(&out, name, value);
-        if out.len() > 256 * 1024 {
-            return command.to_string();
-        }
+        let Some(expanded) = substitute(&out, name, value, LIMIT) else {
+            return Cow::Borrowed(command);
+        };
+        out = Cow::Owned(expanded);
     }
     out
 }
@@ -1103,6 +1116,14 @@ mod tests {
         );
         assert!(git_objects(&w("git show HEAD")).is_empty());
         assert!(git_objects(&w("git log --format=%h:%s")).is_empty());
+    }
+
+    #[test]
+    fn substitutions_respect_the_byte_budget() {
+        assert_eq!(substitute("[$X]", "X", "é", 4).as_deref(), Some("[é]"));
+        assert_eq!(substitute("[$X]", "X", "é", 3), None);
+        assert_eq!(substitute("$X$X", "X", "abc", 5), None);
+        assert!(matches!(with_assigned("cargo test"), Cow::Borrowed(_)));
     }
 
     #[test]

@@ -9,6 +9,7 @@
 
 mod risk;
 mod scan;
+mod scripts;
 mod state;
 
 use std::io::Read;
@@ -136,11 +137,22 @@ fn patch_paths(patch: &str) -> Vec<String> {
         "*** Delete File:",
         "*** Move to:",
     ];
+    let mut updating = false;
     patch
         .lines()
         .filter_map(|line| {
+            // Within an update, a leading space quotes an unchanged line.
+            if updating && line.starts_with(' ') {
+                return None;
+            }
             let line = line.trim_start();
-            let rest = HEADERS.iter().find_map(|h| line.strip_prefix(h))?;
+            if line == "*** End of File" {
+                updating = false;
+            }
+            let (header, rest) = HEADERS
+                .iter()
+                .find_map(|h| Some((*h, line.strip_prefix(h)?)))?;
+            updating = matches!(header, "*** Update File:" | "*** Move to:");
             Some(rest.trim().to_string()).filter(|p| !p.is_empty())
         })
         .collect()
@@ -159,24 +171,36 @@ enum Verdict {
 /// `config_path` is where the rules live, which tool calls may not change
 /// without asking.
 pub fn run(agent: Agent, config: anyhow::Result<Config>, config_path: &Path) -> anyhow::Result<()> {
-    let mut raw = String::new();
-    let read = std::io::stdin()
-        .take(8 * 1024 * 1024)
-        .read_to_string(&mut raw)
-        .map_err(anyhow::Error::from)
-        .and_then(|_| Ok(serde_json::from_str::<HookInput>(&raw)?));
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let raw = read_raw(std::io::stdin(), LIMIT);
+    let read = match &raw {
+        Ok(bytes) => parse_input(bytes, LIMIT),
+        Err(e) => Err(anyhow::anyhow!("reading the hook input: {e}")),
+    };
+    // A result too big to read already happened: there is nothing to
+    // allow or refuse, and an answer for another event would confuse the agent.
+    if read.is_err()
+        && agent == Agent::ClaudeCode
+        && raw
+            .as_deref()
+            .ok()
+            .and_then(event_in)
+            .is_some_and(|event| matches!(event, "PostToolUse" | "SessionStart"))
+    {
+        return Ok(());
+    }
     let guard = guarded(config_path).map_err(anyhow::Error::from);
     let (verdict, event) = match (config, guard, read) {
         // After a tool ran, and at the start of a session: nothing to allow
         // or refuse, only text to look at.
-        (Ok(config), _, Ok(input))
+        (config, _, Ok(input))
             if agent == Agent::ClaudeCode
                 && matches!(
                     input.hook_event_name.as_deref(),
                     Some("PostToolUse" | "SessionStart")
                 ) =>
         {
-            if let Some(out) = after(&config, input) {
+            if let Some(out) = config.ok().and_then(|config| after(&config, input)) {
                 println!("{out}");
             }
             return Ok(());
@@ -189,7 +213,7 @@ pub fn run(agent: Agent, config: anyhow::Result<Config>, config_path: &Path) -> 
                 _ => state::Marks::default(),
             };
             let judged = judge(&config, &guard, &call, &marks);
-            if let Some(touched) = judged.touched {
+            if let Some(touched) = judged.touched.filter(|_| config.effective.hook.send_lock) {
                 if let Some(session) = &call.session {
                     state::mark(home, session, Some(touched), None);
                 }
@@ -197,16 +221,54 @@ pub fn run(agent: Agent, config: anyhow::Result<Config>, config_path: &Path) -> 
             }
             (judged.verdict, call.event)
         }
-        // A verdict for a call that already ran would only confuse the agent.
-        (_, _, Err(_)) if raw.contains("PostToolUse") || raw.contains("SessionStart") => {
-            return Ok(());
-        }
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => (failure(&e), None),
+        (Err(e), _, Ok(input)) | (_, Err(e), Ok(input)) => (failure(&e), input.hook_event_name),
+        (_, _, Err(e)) => (failure(&e), None),
     };
     if let Some(out) = render(agent, event.as_deref(), verdict) {
         println!("{out}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn read_input(input: impl Read, limit: u64) -> anyhow::Result<HookInput> {
+    parse_input(&read_raw(input, limit)?, limit)
+}
+
+/// Up to `limit + 1` bytes of the hook input. The rest is read and dropped
+/// (up to a bound), so the agent isn't left writing into a closed pipe.
+fn read_raw(mut input: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    (&mut input).take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        std::io::copy(&mut input.take(32 * limit), &mut std::io::sink())?;
+    }
+    Ok(bytes)
+}
+
+fn parse_input(bytes: &[u8], limit: u64) -> anyhow::Result<HookInput> {
+    anyhow::ensure!(
+        bytes.len() as u64 <= limit,
+        "hook input exceeds {limit} bytes"
+    );
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+/// The value of the first `"hook_event_name"` key in input that couldn't
+/// be parsed whole. Claude Code sends that key before `tool_input` and
+/// `tool_response`, and text inside a JSON string can't hold an unescaped
+/// `"`, so what a tool was given or returned can't stand in for it.
+fn event_in(bytes: &[u8]) -> Option<&str> {
+    const KEY: &[u8] = b"\"hook_event_name\"";
+    let at = bytes.windows(KEY.len()).position(|w| w == KEY)?;
+    let rest = &bytes[at + KEY.len()..];
+    let skip = |b: &[u8]| -> usize { b.iter().take_while(|c| c.is_ascii_whitespace()).count() };
+    let rest = &rest[skip(rest)..];
+    let rest = rest.strip_prefix(b":")?;
+    let rest = &rest[skip(rest)..];
+    let rest = rest.strip_prefix(b"\"")?;
+    let end = rest.iter().take(64).position(|c| *c == b'"')?;
+    std::str::from_utf8(&rest[..end]).ok()
 }
 
 fn failure(e: &anyhow::Error) -> Verdict {
@@ -324,22 +386,20 @@ fn after(config: &Config, input: HookInput) -> Option<Value> {
     let home = config.home();
     let event = input.hook_event_name.clone().unwrap_or_default();
     let (source, found) = if event == "SessionStart" {
-        let cwd = input.cwd.clone().unwrap_or_default();
-        let folders = [cwd.as_str(), home];
-        folders
-            .iter()
+        input
+            .cwd
+            .as_deref()
+            .filter(|&cwd| cwd != home)
+            .into_iter()
+            .chain([home])
             .filter(|f| !f.is_empty())
             .flat_map(|folder| {
                 INSTRUCTION_FILES
                     .iter()
                     .map(move |name| Path::new(folder).join(name))
             })
-            .chain([Path::new(home).join(".claude/CLAUDE.md")])
             .find_map(|file| {
-                let size = std::fs::metadata(&file).ok()?.len();
-                let text = std::fs::read_to_string(&file)
-                    .ok()
-                    .filter(|_| size <= 4 * 1024 * 1024)?;
+                let text = read_text_file(&file, 4 * 1024 * 1024)?;
                 Some((file.display().to_string(), scan::scan(&text)?))
             })?
     } else {
@@ -366,6 +426,26 @@ fn after(config: &Config, input: HookInput) -> Option<Value> {
             ),
         }
     }))
+}
+
+/// Read a regular UTF-8 file within the limit, including if it grows after opening.
+fn read_text_file(path: &Path, limit: u64) -> Option<String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opening a FIFO to inspect its metadata must not wait for a writer.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(limit + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= limit).then_some(text)
 }
 
 /// Built-in rules that only alert in the watcher, because programs read
@@ -434,6 +514,29 @@ fn decide(config: &Config, guard: &GlobSet, call: &Call) -> Verdict {
 /// [`decide_call`], and then the question a marked session gets before a
 /// call that can send data somewhere the user hasn't trusted.
 fn judge(config: &Config, guard: &GlobSet, call: &Call, marks: &state::Marks) -> Judged {
+    let policy = HostPolicy::new(config.network_allow(), false);
+    let known = |host: &str| policy.is_known(host);
+    let mut touched = None;
+    let verdict = judge_at(config, guard, call, marks, &known, &mut touched, 0);
+    if matches!(verdict, Verdict::Deny(_)) {
+        touched = None;
+    }
+    Judged { verdict, touched }
+}
+
+/// How deep a script that runs a script is followed.
+const SCRIPT_DEPTH: usize = 2;
+
+/// [`judge`] of one call, and of the scripts its command runs.
+fn judge_at(
+    config: &Config,
+    guard: &GlobSet,
+    call: &Call,
+    marks: &state::Marks,
+    known: &dyn Fn(&str) -> bool,
+    touched: &mut Option<String>,
+    depth: usize,
+) -> Verdict {
     let home = config.home();
     // `d=.aws; cat ~/$d/credentials`: the variables the command sets itself.
     let mut filled;
@@ -442,16 +545,15 @@ fn judge(config: &Config, guard: &GlobSet, call: &Call, marks: &state::Marks) ->
         let with = risk::with_assigned(command);
         if with != command {
             filled = call.clone();
-            filled.input["command"] = Value::String(with);
+            filled.input["command"] = Value::String(with.into_owned());
             call = &filled;
         }
     }
-    let policy = HostPolicy::new(config.network_allow(), false);
-    let known = |host: &str| policy.is_known(host);
-    let mut touched = None;
-    let verdict = decide_call(config, guard, call, &known, &mut touched);
+    let mut read = None;
+    let verdict = decide_call(config, guard, call, known, &mut read);
+    *touched = touched.take().or(read);
     let verdict = match (verdict, marks.reason()) {
-        (Verdict::Allow, Some(why)) => match outbound(call, home, &known) {
+        (Verdict::Allow, Some(why)) => match outbound(call, home, known) {
             Some(to) => Verdict::Ask(format!(
                 "Sentinel: earlier in this session {why}, and {} can send data to {to}. \
                  Approve it only if you expected it.",
@@ -461,10 +563,40 @@ fn judge(config: &Config, guard: &GlobSet, call: &Call, marks: &state::Marks) ->
         },
         (verdict, _) => verdict,
     };
-    if matches!(verdict, Verdict::Deny(_)) {
-        touched = None;
+    // What the command runs from files: `./run.sh`, `make`, `npm test`.
+    let command = call.input.get("command").and_then(Value::as_str);
+    let Some(command) = command else {
+        return verdict;
+    };
+    if depth >= SCRIPT_DEPTH || matches!(verdict, Verdict::Deny(_)) {
+        return verdict;
     }
-    Judged { verdict, touched }
+    let mut verdict = verdict;
+    for ran in scripts::ran(&expand_vars(command, home), &call.cwd, home) {
+        let mut inner = Call {
+            cwd: ran.cwd,
+            input: Value::Null,
+            tool: call.tool.clone(),
+            event: call.event.clone(),
+            session: call.session.clone(),
+        };
+        for command in ran.commands {
+            inner.input = json!({ "command": command });
+            match judge_at(config, guard, &inner, marks, known, touched, depth + 1) {
+                Verdict::Ask(why) if matches!(verdict, Verdict::Allow) => {
+                    verdict = Verdict::Ask(within(why, &ran.from));
+                }
+                Verdict::Deny(why) => return Verdict::Deny(within(why, &ran.from)),
+                _ => {}
+            }
+        }
+    }
+    verdict
+}
+
+/// A reason found in what a command runs, saying where.
+fn within(why: String, from: &str) -> String {
+    format!("{why} (This is in {from}, which the command runs.)")
 }
 
 fn decide_call(
@@ -487,7 +619,11 @@ fn decide_call(
         hit
     };
     let named = candidates(&call.tool, &call.input, &call.cwd, home);
-    let written = named.written;
+    let written: Vec<_> = named
+        .written
+        .into_iter()
+        .map(|(p, k)| (forward(p), k))
+        .collect();
     let paths: Vec<String> = named.paths.into_iter().map(forward).collect();
     // A shell command's paths are reads, except the ones it is seen to
     // change (see [`changes`]).
@@ -528,9 +664,8 @@ fn decide_call(
         );
         Some((hit, reason))
     });
-    let changed = written.into_iter().filter_map(|(p, kind)| {
-        let p = forward(p);
-        let hit = raise(config.protected(&p, kind)?);
+    let changed = written.iter().filter_map(|(p, kind)| {
+        let hit = raise(config.protected(p, *kind)?);
         let reason = format!(
             "Sentinel: {} changes {p}, which is protected by \"{}\".",
             call.tool, hit.rule
@@ -573,6 +708,9 @@ fn decide_call(
     };
     // A protected file handed to a network program is leaving the machine,
     // so that asks even when its rule only alerts.
+    if matches!(by_rule, Verdict::Deny(_)) {
+        return by_rule;
+    }
     let sent = named.sent.into_iter().map(forward).find_map(|p| {
         let hit = config.protected(&p, AccessKind::Read)?;
         Some(format!(
@@ -580,11 +718,7 @@ fn decide_call(
             call.tool, hit.rule
         ))
     });
-    let by_rule = match (by_rule, sent) {
-        (Verdict::Deny(reason), _) => Verdict::Deny(reason),
-        (_, Some(reason)) => Verdict::Ask(reason),
-        (verdict, None) => verdict,
-    };
+    let by_rule = sent.map_or(by_rule, Verdict::Ask);
     // A download that is run at once asks, whatever the protected rules say.
     let by_rule = match (by_rule, call.input.get("command").and_then(Value::as_str)) {
         (Verdict::Allow, Some(command)) => match download_then_run(command, &call.cwd, home) {
@@ -625,12 +759,22 @@ fn decide_call(
         },
         verdict => verdict,
     };
-    if matches!(by_rule, Verdict::Deny(_))
-        || READ_ONLY_TOOLS.contains(&call.tool.as_str())
-        || mcp_reads(&call.tool)
-    {
+    // Text written to steer an agent, put where an agent will read it.
+    let by_rule = match by_rule {
+        Verdict::Allow => planted(config, call, &paths, &written).map_or(Verdict::Allow, |why| {
+            Verdict::Ask(format!(
+                "Sentinel: {} writes {why}. Approve it only if you expected it.",
+                call.tool
+            ))
+        }),
+        verdict => verdict,
+    };
+    if READ_ONLY_TOOLS.contains(&call.tool.as_str()) || mcp_reads(&call.tool) {
         return by_rule;
     }
+    let Some(path) = paths.iter().find(|p| guard.is_match(p)) else {
+        return by_rule;
+    };
     // A shell command that only reads the guarded file (`cat`, `jq`) can't
     // change it.
     let command_reads = call
@@ -639,13 +783,14 @@ fn decide_call(
         .and_then(Value::as_str)
         .filter(|_| PATH_KEYS.iter().all(|k| call.input.get(*k).is_none()))
         .is_some_and(|c| reads_only(&expand_vars(c, home), guard, &call.cwd, home, 0));
-    match paths.iter().find(|p| guard.is_match(p)) {
-        Some(path) if !command_reads => Verdict::Ask(format!(
+    if command_reads {
+        by_rule
+    } else {
+        Verdict::Ask(format!(
             "Sentinel: {} may change {path}, which can turn Sentinel's checks off or change \
              what the agent runs.",
             call.tool
-        )),
-        _ => by_rule,
+        ))
     }
 }
 
@@ -804,6 +949,55 @@ fn written_text(call: &Call) -> Vec<&str> {
             .filter_map(|edit| edit.get("new_string")?.as_str()),
     );
     out
+}
+
+/// Is this a file an agent reads as instructions or settings?
+fn instructions_file(config: &Config, path: &str) -> bool {
+    let by_rule = config
+        .protected(path, AccessKind::Write)
+        .is_some_and(|hit| {
+            ["Agent instructions", "Agent and Sentinel settings"].contains(&hit.rule.as_str())
+        });
+    let lower = path.to_ascii_lowercase();
+    by_rule
+        || INSTRUCTION_FILES
+            .iter()
+            .any(|name| lower.ends_with(&format!("/{}", name.to_ascii_lowercase())))
+        || [
+            "/.claude/skills/",
+            "/.claude/commands/",
+            "/.claude/agents/",
+            "/.cursor/rules/",
+        ]
+        .iter()
+        .any(|dir| lower.contains(dir))
+}
+
+/// Text written to steer an agent, in what the call writes, in words: text
+/// nobody can see, anywhere; wording addressed to an AI, in a file an agent
+/// reads as its instructions.
+fn planted(config: &Config, call: &Call, paths: &[String], written: &[Change]) -> Option<String> {
+    let command = call.input.get("command").and_then(Value::as_str);
+    let texts = written_text(call).into_iter().chain(command);
+    for text in texts {
+        let Some(found) = scan::scan(text) else {
+            continue;
+        };
+        let target = if writes(&call.tool) {
+            paths.iter().find(|p| instructions_file(config, p))
+        } else {
+            written
+                .iter()
+                .map(|(p, _)| p)
+                .find(|p| instructions_file(config, p))
+        };
+        match target {
+            Some(target) => return Some(format!("{found} into {target}, which agents read")),
+            None if !found.contains("addressed to an AI") => return Some(found),
+            None => {}
+        }
+    }
+    None
 }
 
 /// A protected path named, from the home folder or the root, in code a tool
@@ -1052,20 +1246,23 @@ fn candidates(tool: &str, input: &Value, cwd: &str, home: &str) -> Named {
     let strings = PATH_KEYS
         .iter()
         .chain(&["pattern", "glob"])
-        .filter_map(|key| Some((*key, input.get(*key)?.as_str()?.to_string())));
+        .filter_map(|key| Some((*key, input.get(*key)?.as_str()?)));
     // Gemini's read_many_files takes a list.
+    let mut seen = std::collections::HashSet::new();
     let listed = input
         .get("paths")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|v| Some(("path", v.as_str()?.to_string())));
-    for (key, s) in strings.chain(listed).collect::<Vec<_>>() {
+        .filter_map(Value::as_str)
+        .filter(|path| seen.insert(*path))
+        .map(|path| ("path", path));
+    for (key, s) in strings.chain(listed) {
         // A grep `pattern` is a regex, not a path; only a glob's is a path.
         if key == "pattern" && !tool.eq_ignore_ascii_case("glob") {
             continue;
         }
-        let s = expand_vars(&s, home);
+        let s = expand_vars(s, home);
         let joined = match (key, base) {
             ("pattern" | "glob", Some(base)) if !is_absolute(&s) && !s.starts_with('~') => {
                 format!("{}/{s}", base.trim_end_matches('/'))
@@ -1673,12 +1870,15 @@ const RECURSIVE_COMMANDS: &[&str] = &[
 ];
 
 /// `-r`, `-R`, `-rn`, `--recursive`: how grep, cp, ls and others recurse.
-fn recursive_flag(word: &str) -> bool {
+fn recursive_flag(program: &str, word: &str) -> bool {
+    if program == "sort" {
+        return false;
+    }
     word == "--recursive"
         || word.strip_prefix('-').is_some_and(|f| {
             !f.starts_with('-')
                 && f.chars().all(|c| c.is_ascii_alphanumeric())
-                && f.contains(['r', 'R'])
+                && (f.contains('R') || (program != "ls" && f.contains('r')))
         })
 }
 
@@ -1715,7 +1915,13 @@ fn searched_folders(tool: &str, input: &Value, cwd: &str, home: &str) -> Vec<Str
         }
         for (dir, words) in simple_commands(&expand_vars(command, home), cwd, home) {
             let program = words[0].rsplit('/').next().unwrap_or_default();
-            if !RECURSIVE_COMMANDS.contains(&program) && !words.iter().any(|w| recursive_flag(w)) {
+            if !RECURSIVE_COMMANDS.contains(&program)
+                && !words
+                    .iter()
+                    .skip(1)
+                    .take_while(|w| w.as_str() != "--")
+                    .any(|w| recursive_flag(program, w))
+            {
                 continue;
             }
             let operands: Vec<String> = words[1..]
@@ -2166,7 +2372,21 @@ fn tokens(command: &str, windows: bool, split_eq: bool, redirects: bool) -> Vec<
             (Some('"'), '\\') => word.extend(chars.next()),
             (Some(_), c) => word.push(c),
             (None, '\'' | '"') => quote = Some(c),
+            // A backslash at the end of a line joins it to the next.
+            (None, '\\') if chars.clone().next() == Some('\n') => {
+                chars.next();
+            }
             (None, '\\') => word.extend(chars.next()),
+            // A comment runs to the end of the line.
+            (None, '#') if word.is_empty() => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                prev = Some('\n');
+                push_separator(&mut words);
+            }
             // `2>&1`, `>&2`, `&>file`, `>|file`: parts of a redirect, not boundaries.
             (None, '&')
                 if matches!(before, Some('>' | '<')) || chars.clone().next() == Some('>') =>
@@ -2176,6 +2396,13 @@ fn tokens(command: &str, windows: bool, split_eq: bool, redirects: bool) -> Vec<
                 }
             }
             (None, '|') if before == Some('>') => {}
+            // A new line ends a command, like `;`.
+            (None, '\n') => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                push_separator(&mut words);
+            }
             (None, c) if c.is_whitespace() || ";|&<>()`".contains(c) || (split_eq && c == '=') => {
                 if !word.is_empty() {
                     words.push(std::mem::take(&mut word));
@@ -2206,6 +2433,13 @@ fn tokens(command: &str, windows: bool, split_eq: bool, redirects: bool) -> Vec<
         words.push(word);
     }
     words
+}
+
+/// End a command at a new line or after a comment, unless one just ended.
+fn push_separator(words: &mut Vec<String>) {
+    if words.last().is_some_and(|w| w != SEPARATOR && w != PIPE) {
+        words.push(SEPARATOR.to_string());
+    }
 }
 
 /// Absolute and `~`-expanded, with any `.` and `..` still in it.
@@ -2472,6 +2706,38 @@ for reads); block rules deny both."#
 mod tests {
     use super::*;
     use sentinel_core::config::{ConfigFile, Preset, ProtectRule};
+
+    #[test]
+    fn input_size_is_checked_before_parsing() {
+        let input = br#"{"tool_name":"Read"}"#;
+        assert!(read_input(input.as_slice(), input.len() as u64).is_ok());
+        let padded = [input.as_slice(), b" "].concat();
+        assert!(read_input(padded.as_slice(), input.len() as u64).is_err());
+    }
+
+    #[test]
+    fn the_event_of_unreadable_input_is_its_first_event_key() {
+        let post = br#"{"session_id":"s","hook_event_name" : "PostToolUse","tool_response":"aaa"#;
+        assert_eq!(event_in(post), Some("PostToolUse"));
+        // A tool's arguments can't name another event for the call.
+        let pre = br#"{"hook_event_name":"PreToolUse","tool_input":{"hook_event_name":"PostToolUse","content":"aaa"#;
+        assert_eq!(event_in(pre), Some("PreToolUse"));
+        let quoted = br#"{"tool_input":{"content":"\"hook_event_name\":\"PostToolUse\" aaa"#;
+        assert_eq!(event_in(quoted), None);
+        assert_eq!(event_in(b"not json"), None);
+    }
+
+    #[test]
+    fn file_inspection_accepts_only_regular_utf8_files_within_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "café").unwrap();
+        assert_eq!(read_text_file(&path, 5).as_deref(), Some("café"));
+        assert_eq!(read_text_file(&path, 4), None);
+        assert_eq!(read_text_file(dir.path(), 20), None);
+        std::fs::write(&path, [0xff]).unwrap();
+        assert_eq!(read_text_file(&path, 5), None);
+    }
 
     fn config() -> Config {
         let file = ConfigFile {

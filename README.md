@@ -228,8 +228,18 @@ itself (`d=.aws; cat ~/$d/credentials`), `~you/`, folders given to a
 container (`docker run -v ~:/h`), files read from git history (`git show
 HEAD:.env`), AppleScript's `do shell script`, paths a script builds from
 pieces (`expanduser('~') + '/.a' + 'ws/credentials'`), commands written as
-text (`echo 'cat ~/.aws/credentials' > run.sh`), and code written to a file
-that names a protected file and uses the network.
+text (`echo 'cat ~/.aws/credentials' > run.sh`), text decoded from base64
+(`cat $(echo … | base64 -d)`), and code written to a file that names a
+protected file and uses the network.
+
+What a command runs from a file is read when it is run and judged like a
+command the agent typed: the script in `./run.sh`, `sh x.sh`, `. x.sh` or
+`python3 x.py` (its `#!` line decides how), the recipes `make` would run, and
+the `package.json` scripts behind `npm test`, `npm run x` or a bare install.
+So a harmless-looking file written in one call doesn't hide what it does in
+the next. A script that runs another is followed two levels deep. Code fetched
+in the same command line can't be read yet, so `git clone … && cd r && make`
+is asked about instead.
 
 ### Between calls and after them
 

@@ -287,7 +287,7 @@ pub fn encoded_command(program_path: &str, args: &[String]) -> Option<String> {
 
 /// Standard base64, padding and whitespace optional; `None` if anything
 /// else is in it.
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub fn base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let (mut bits, mut have) = (0u32, 0);
     for c in text
